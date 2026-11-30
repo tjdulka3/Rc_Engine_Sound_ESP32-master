@@ -66,7 +66,7 @@ void webInterface()
               client.println("<!DOCTYPE html><html>");
               client.println("<head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
               client.println("<link rel=\"icon\" href=\"data:,\">");
-              client.println("<title>PistenBully 600 Sound & Light Controller</title>");
+              client.println("<title>Sound & Light Controller</title>");
 
 #if defined USE_CSS
               // CSS styles for buttons
@@ -121,10 +121,10 @@ void webInterface()
 
               client.println("<body onload=\"readDefaults()\">");
 
-              client.println("<h1>PistenBully 600 Sound & Light Controller</h1>"); // Website title
-              // client.printf("<p>Vehicle: %s\n", ssid); // TODO, not working!
+              client.println("<h1>Sound & Light Controller</h1>"); // Website title
+              client.printf("<p>Selected vehicle: %s</p>\n", VEHICLE_NAME);
               client.printf("<p>Software version: %s\n", codeVersion);
-              client.printf("<p style=\"color:red;\"><b>Don't mess around while driving!</b></p>");
+              client.printf("<p style=\"color:red;\"><b>Don't change settings while driving!</b></p>");
 
 #if defined BATTERY_PROTECTION
               client.println("<hr>"); // Horizontal line ===================================================================================================================================================
