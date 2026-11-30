@@ -1,0 +1,444 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Vehicle sound preview</title>
+  <style>
+    body { font-family: Arial, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+    fieldset { background: #eee; border: 1px solid #aaa; }
+    label { display: block; margin-top: 1rem; font-weight: bold; }
+    input, button { margin: 0.4rem 0; }
+    button { padding: 0.4rem 1rem; margin-right: 0.5rem; }
+    #status { white-space: pre-wrap; }
+    #details { white-space: pre-wrap; font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+  <h1>Vehicle sound preview</h1>
+  <p>Preview a vehicle without an ESP32. Use Chrome, Edge, or another browser that supports folder selection.</p>
+  <fieldset>
+    <legend>Select files</legend>
+    <label for="vehicle">1. Vehicle preset (.h)</label>
+    <input id="vehicle" type="file" accept=".h">
+    <label for="sounds">2. Select the project's <code>src\vehicles\sounds</code> folder</label>
+    <input id="sounds" type="file" webkitdirectory directory multiple>
+    <p>Browsers need permission to read the sound files referenced by the vehicle preset. The files stay on your computer.</p>
+    <button id="play" disabled>Play sequence</button>
+    <button id="stop" disabled>Stop</button>
+    <p id="status" role="status">Select a vehicle preset and the sounds folder.</p>
+    <div id="details"></div>
+  </fieldset>
+  <p>Sequence: startup, idle for 5 seconds, accelerate for 5 seconds, hold full throttle for 5 seconds, decelerate for 5 seconds, idle for 5 seconds, reverse with beeping for 5 seconds, return to idle, honk, then shut down. The return to idle takes at least 2 seconds. This is an approximation of the firmware, not an ESP32 emulator.</p>
+
+<script>
+"use strict";
+
+const vehicleInput = document.querySelector("#vehicle");
+const soundsInput = document.querySelector("#sounds");
+const playButton = document.querySelector("#play");
+const stopButton = document.querySelector("#stop");
+const status = document.querySelector("#status");
+const details = document.querySelector("#details");
+let vehicle = null;
+let context = null;
+let phaseTimer = null;
+let loadVersion = 0;
+
+function stripComments(text) {
+  return text.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, "");
+}
+
+function parsePreset(text) {
+  const defines = new Set();
+  const stack = [];
+  const includes = [];
+  const activeLines = [];
+  let active = true;
+  for (const line of stripComments(text).split(/\r?\n/)) {
+    const directive = /^\s*#\s*(\w+)\b\s*(.*)$/.exec(line);
+    if (directive) {
+      const [, command, argument] = directive;
+      if (command === "ifdef" || command === "ifndef") {
+        if (!/^\w+$/.test(argument.trim())) throw new Error("Unsupported conditional: " + line.trim());
+        const condition = defines.has(argument.trim()) === (command === "ifdef");
+        stack.push({parent: active, condition, hadElse: false});
+        active = active && condition;
+      } else if (command === "else") {
+        const frame = stack[stack.length - 1];
+        if (!frame || frame.hadElse) throw new Error("Invalid #else in vehicle preset.");
+        frame.hadElse = true;
+        active = frame.parent && !frame.condition;
+      } else if (command === "endif") {
+        if (!stack.length) throw new Error("Unexpected #endif in vehicle preset.");
+        active = stack.pop().parent;
+      } else if (command === "if" || command === "elif") {
+        throw new Error("Unsupported #" + command + " in vehicle preset; use a preset with #ifdef conditions.");
+      } else if (active && command === "define") {
+        const name = /^(\w+)/.exec(argument);
+        if (name) defines.add(name[1]);
+        activeLines.push(line);
+      } else if (active && command === "undef") {
+        defines.delete(argument.trim());
+      } else if (active && command === "include") {
+        const include = /^["]sounds[\\/]([^"\\/]+)["]/i.exec(argument);
+        if (include) includes.push(include[1]);
+      }
+    } else if (active) {
+      activeLines.push(line);
+    }
+  }
+  if (stack.length) throw new Error("Unclosed conditional in vehicle preset.");
+  if (!includes.length) throw new Error("No active sounds/ includes found. Select a vehicle preset, not a sound file.");
+  const activeText = activeLines.join("\n");
+  const name = /#\s*define\s+VEHICLE_NAME\s+"([^"]+)"/.exec(activeText);
+  return {defines, includes, text: activeText, name: name ? name[1] : vehicleInput.files[0].name};
+}
+
+function setting(preset, name, fallback) {
+  const match = new RegExp("\\b" + name + "\\s*=\\s*(-?\\d+)\\s*;").exec(preset.text);
+  if (match) return Number(match[1]);
+  if (fallback !== undefined) return fallback;
+  throw new Error("Missing or unsupported numeric setting: " + name);
+}
+
+function parseSound(text, filename, relevant) {
+  text = stripComments(text);
+  const array = /\b(?:signed\s+char|int8_t)\s+(\w*samples)\s*\[\s*\d*\s*\]\s*=\s*\{([^}]*)\}/i.exec(text);
+  if (!array) throw new Error(filename + ": sound sample array not found.");
+  const prefix = array[1].slice(0, -7);
+  const role = prefix.toLowerCase() || "idle";
+  if (!relevant.has(role)) return null;
+  const rate = new RegExp("\\b" + prefix + "SampleRate\\s*=\\s*(\\d+)\\s*;", "i").exec(text);
+  if (!rate || Number(rate[1]) <= 0) throw new Error(filename + ": sample rate not found.");
+  const values = array[2].split(",");
+  if (values[values.length - 1].trim() === "") values.pop();
+  if (!values.length || values.some(value => !/^\s*-?\d+\s*$/.test(value) || Number(value) < -128 || Number(value) > 127)) {
+    throw new Error(filename + ": invalid 8-bit sample data.");
+  }
+  let loop = null;
+  if (role === "reversing" && /^\s*#\s*define\s+REVERSING_LOOP\b/m.test(text)) {
+    const begin = /\breversingLoopBegin\s*=\s*(\d+)\s*;/.exec(text);
+    const end = /\breversingLoopEnd\s*=\s*(\d+)\s*;/.exec(text);
+    if (!begin || !end || Number(begin[1]) >= Number(end[1]) || Number(end[1]) > values.length) {
+      throw new Error(filename + ": invalid reversing loop points.");
+    }
+    loop = {begin: Number(begin[1]), end: Number(end[1])};
+  }
+  return {role, rate: Number(rate[1]), values: Float32Array.from(values, value => Number(value) / 128), filename, loop};
+}
+
+async function loadVehicle() {
+  const version = ++loadVersion;
+  stopPlayback();
+  vehicle = null;
+  playButton.disabled = true;
+  details.textContent = "";
+  if (!vehicleInput.files.length || !soundsInput.files.length) {
+    status.textContent = "Select a vehicle preset and the sounds folder.";
+    return;
+  }
+  status.textContent = "Loading vehicle and sounds...";
+  try {
+    const preset = parsePreset(await vehicleInput.files[0].text());
+    const files = new Map();
+    for (const file of soundsInput.files) {
+      const key = file.name.toLowerCase();
+      if (files.has(key)) throw new Error("Duplicate sound filename in selected folder: " + file.name);
+      files.set(key, file);
+    }
+    const missing = preset.includes.filter(name => !files.has(name.toLowerCase()));
+    if (missing.length) throw new Error("Sound files not found in the selected folder: " + missing.join(", "));
+    const relevant = new Set(["start", "idle", "rev", "knock", "turbo", "fan", "charger", "parkingbrake", "reversing", "horn"]);
+    if (preset.defines.has("RECORDED_ENGINE_TRANSITIONS")) {
+      for (const role of ["accel", "decel", "shutdown"]) relevant.add(role);
+    }
+    const sounds = {};
+    for (const name of preset.includes) {
+      const sound = parseSound(await files.get(name.toLowerCase()).text(), name, relevant);
+      if (!sound) continue;
+      if (sounds[sound.role]) throw new Error("Multiple active " + sound.role + " sounds in the preset.");
+      sounds[sound.role] = sound;
+    }
+    if (!sounds.start || !sounds.idle) throw new Error("The preset must include an active start sound and idle sound. Check that their #include lines are uncommented.");
+    if (preset.defines.has("REV_SOUND") && !sounds.rev) throw new Error("REV_SOUND is enabled, but no rev sound was found.");
+    if (preset.defines.has("RECORDED_ENGINE_TRANSITIONS") && (!sounds.accel || !sounds.decel || !sounds.shutdown)) {
+      throw new Error("Recorded engine transitions require acceleration, deceleration and shutdown sounds.");
+    }
+    const names = [
+      "startVolumePercentage", "idleVolumePercentage", "engineIdleVolumePercentage", "fullThrottleVolumePercentage",
+      "dieselKnockVolumePercentage", "dieselKnockIdleVolumePercentage", "dieselKnockInterval",
+      "dieselKnockStartPoint", "dieselKnockAdaptiveVolumePercentage", "turboVolumePercentage",
+      "turboIdleVolumePercentage", "fanVolumePercentage", "fanIdleVolumePercentage", "fanStartPoint",
+      "chargerVolumePercentage", "chargerIdleVolumePercentage", "chargerStartPoint", "MAX_RPM_PERCENTAGE",
+      "parkingBrakeVolumePercentage", "reversingVolumePercentage", "hornVolumePercentage"
+    ];
+    if (sounds.rev) names.push("revVolumePercentage", "engineRevVolumePercentage", "revSwitchPoint", "idleEndPoint");
+    if (preset.defines.has("RECORDED_ENGINE_TRANSITIONS")) {
+      names.push("accelVolumePercentage", "decelVolumePercentage", "shutdownVolumePercentage");
+    }
+    const settings = Object.fromEntries(names.map(name => [name, setting(preset, name)]));
+    if (sounds.rev) settings.idleVolumeProportionPercentage = setting(preset, "idleVolumeProportionPercentage", 100);
+    if (settings.MAX_RPM_PERCENTAGE <= 0 || settings.dieselKnockInterval <= 0 ||
+        (sounds.rev && settings.idleEndPoint <= settings.revSwitchPoint)) {
+      throw new Error("Invalid RPM, knock interval, or idle/rev transition settings in the preset.");
+    }
+    if (version !== loadVersion) return;
+    vehicle = {preset, sounds, settings};
+    status.textContent = "Ready: " + preset.name;
+    details.textContent = Object.values(sounds).map(sound => sound.role + ": " + sound.filename).join("\n");
+    if (sounds.rev && !/\bidleVolumeProportionPercentage\s*=/.test(preset.text)) {
+      details.textContent += "\nMissing idle/rev proportion: using 100% idle at low RPM.";
+    }
+    if (!sounds.reversing) details.textContent += "\nNo reversing sound is selected in this preset.";
+    else if (settings.reversingVolumePercentage === 0) details.textContent += "\nReversing sound is muted in this preset.";
+    if (!sounds.horn) details.textContent += "\nNo horn sound is selected in this preset.";
+    else if (settings.hornVolumePercentage === 0) details.textContent += "\nHorn sound is muted in this preset.";
+    playButton.disabled = false;
+  } catch (error) {
+    if (version === loadVersion) status.textContent = "Cannot load vehicle: " + error.message;
+  }
+}
+
+function stopPlayback() {
+  if (phaseTimer !== null) clearInterval(phaseTimer);
+  phaseTimer = null;
+  if (context) {
+    context.close();
+    context = null;
+  }
+  stopButton.disabled = true;
+}
+
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(max, value));
+}
+
+function lerp(a, b, amount) {
+  return a + (b - a) * amount;
+}
+
+function bufferFor(ctx, sound) {
+  const buffer = ctx.createBuffer(1, sound.values.length, sound.rate);
+  buffer.copyToChannel(sound.values, 0);
+  return buffer;
+}
+
+function playSequence() {
+  if (!vehicle) return;
+  stopPlayback();
+  try {
+    const ctx = new AudioContext();
+    context = ctx;
+    const {sounds, settings: s, preset} = vehicle;
+    const buffers = {};
+    for (const [role, sound] of Object.entries(sounds)) buffers[role] = bufferFor(ctx, sound);
+    const master = ctx.createGain();
+    master.gain.value = 0.2;
+    master.connect(ctx.destination);
+    const begin = ctx.currentTime + 0.1;
+    const idleBegin = begin + buffers.start.duration;
+    const accelBegin = idleBegin + 5;
+    const fullThrottle = accelBegin + 5;
+    const decelBegin = fullThrottle + 5;
+    const idleAgain = decelBegin + 5;
+    const reverseBegin = idleAgain + 5;
+    const reverseEnd = reverseBegin + 5;
+    const hornBegin = reverseEnd + (buffers.decel ? Math.max(2, buffers.decel.duration) : 2);
+    const shutdown = hornBegin + (buffers.horn ? buffers.horn.duration : 0);
+    const shutdownEnd = shutdown + (buffers.shutdown ? buffers.shutdown.duration : 2);
+    let end = shutdownEnd;
+
+    function source(role, when, loop, destination = master) {
+      const node = ctx.createBufferSource();
+      node.buffer = buffers[role];
+      node.loop = loop;
+      const gain = ctx.createGain();
+      node.connect(gain).connect(destination);
+      node.start(when);
+      return {node, gain: gain.gain};
+    }
+    const start = source("start", begin, false);
+    start.gain.value = 0.8 * s.startVolumePercentage / 100 *
+      (preset.defines.has("STEAM_LOCOMOTIVE_MODE") ? 1 : s.engineIdleVolumePercentage / 100);
+
+    const engineMix = ctx.createGain();
+    engineMix.connect(master);
+    const idle = source("idle", idleBegin, true, engineMix);
+    const rev = sounds.rev ? source("rev", idleBegin, true, engineMix) : null;
+    const extras = {};
+    for (const role of ["turbo", "fan", "charger"]) {
+      if (sounds[role]) extras[role] = source(role, idleBegin, true);
+    }
+    if (sounds.reversing) {
+      const reverse = source("reversing", reverseBegin, true);
+      reverse.gain.value = 0.2 * s.reversingVolumePercentage / 100;
+      if (sounds.reversing.loop) {
+        reverse.node.loopStart = sounds.reversing.loop.begin / sounds.reversing.rate;
+        reverse.node.loopEnd = sounds.reversing.loop.end / sounds.reversing.rate;
+      }
+      reverse.node.stop(reverseEnd);
+    }
+    if (sounds.horn) {
+      const horn = source("horn", hornBegin, false);
+      horn.gain.value = 0.8 * s.hornVolumePercentage / 100;
+    }
+    if (sounds.accel) {
+      function transition(role, when, maxDuration) {
+        const duration = Math.min(buffers[role].duration, maxDuration);
+        const fade = Math.min(0.02, duration / 2);
+        const track = source(role, when, false);
+        const volume = 0.8 * s[role + "VolumePercentage"] / 100;
+        track.gain.setValueAtTime(0, when);
+        track.gain.linearRampToValueAtTime(volume, when + fade);
+        track.gain.setValueAtTime(volume, when + duration - fade);
+        track.gain.linearRampToValueAtTime(0, when + duration);
+        track.node.stop(when + duration);
+        engineMix.gain.setValueAtTime(1, when);
+        engineMix.gain.linearRampToValueAtTime(0, when + fade);
+        engineMix.gain.setValueAtTime(0, when + duration - fade);
+        engineMix.gain.linearRampToValueAtTime(1, when + duration);
+      }
+      transition("accel", accelBegin, 5);
+      transition("decel", decelBegin, 5);
+      transition("accel", reverseBegin, 5);
+      transition("decel", reverseEnd, hornBegin - reverseEnd);
+    }
+    const rpmRatio = s.MAX_RPM_PERCENTAGE / 100;
+    const idleProportion = (s.idleVolumeProportionPercentage || 0) / 100;
+    function engineProfile(time) {
+      if (time < accelBegin) return {rpm: 0, throttle: 0};
+      if (time < fullThrottle) {
+        const rpm = (time - accelBegin) / 5;
+        return {rpm, throttle: rpm};
+      }
+      if (time < decelBegin) return {rpm: 1, throttle: 1};
+      if (time < idleAgain) return {rpm: (idleAgain - time) / 5, throttle: 0};
+      if (time < reverseBegin) return {rpm: 0, throttle: 0};
+      if (time < reverseEnd) {
+        const rpm = (time - reverseBegin) / 5;
+        return {rpm, throttle: rpm};
+      }
+      if (time < hornBegin) return {rpm: (hornBegin - time) / (hornBegin - reverseEnd), throttle: 0};
+      return {rpm: 0, throttle: 0};
+    }
+    function updateAt(time, rpm, throttle) {
+      const speed = 1 / (1 - rpm * (1 - 1 / rpmRatio));
+      const rpmValue = rpm * 500;
+      const idleMix = rev ? idleProportion * (1 - clamp((rpmValue - s.revSwitchPoint) / (s.idleEndPoint - s.revSwitchPoint), 0, 1)) : 1;
+      idle.node.playbackRate.setValueAtTime(speed, time);
+      idle.gain.setValueAtTime(0.8 * s.idleVolumePercentage / 100 * lerp(s.engineIdleVolumePercentage, s.fullThrottleVolumePercentage, throttle) / 100 * idleMix, time);
+      if (rev) {
+        rev.node.playbackRate.setValueAtTime(speed * sounds.idle.rate / sounds.rev.rate, time);
+        rev.gain.setValueAtTime(0.8 * s.revVolumePercentage / 100 * lerp(s.engineRevVolumePercentage, s.fullThrottleVolumePercentage, throttle) / 100 * (1 - idleMix), time);
+      }
+      for (const role of Object.keys(extras)) {
+        const startPoint = role === "turbo" ? 0 : s[role + "StartPoint"];
+        const fraction = clamp((rpmValue - startPoint) / Math.max(1, 500 - startPoint), 0, 1);
+        const dynamic = lerp(s[role + "IdleVolumePercentage"], 100, fraction) / 100;
+        extras[role].node.playbackRate.setValueAtTime(speed * sounds.idle.rate / sounds[role].rate, time);
+        extras[role].gain.setValueAtTime(0.2 * s[role + "VolumePercentage"] / 100 * dynamic, time);
+      }
+    }
+    for (let time = idleBegin; time < shutdown; time += 0.05) {
+      const {rpm, throttle} = engineProfile(time);
+      updateAt(time, rpm, throttle);
+    }
+    updateAt(shutdown, 0, 0);
+
+    if (sounds.knock && s.dieselKnockVolumePercentage > 0) {
+      let phase = 0;
+      let cylinder = 0;
+      let previous = null;
+      const step = 0.005;
+      for (let elapsed = 0; idleBegin + elapsed < shutdown; elapsed += step) {
+        const {rpm, throttle} = engineProfile(idleBegin + elapsed);
+        const speed = 1 / (1 - rpm * (1 - 1 / rpmRatio));
+        phase += step * sounds.idle.rate * speed * s.dieselKnockInterval / sounds.idle.values.length;
+        if (phase >= 1) {
+          phase -= 1;
+          cylinder = cylinder % s.dieselKnockInterval + 1;
+          const time = idleBegin + elapsed;
+          if (previous) previous.stop(time);
+          const knock = source("knock", time, false);
+          previous = knock.node;
+          const dynamic = lerp(s.dieselKnockIdleVolumePercentage, 100,
+            clamp((throttle * 500 - s.dieselKnockStartPoint) / Math.max(1, 500 - s.dieselKnockStartPoint), 0, 1)) / 100;
+          const loud = preset.defines.has("V8") ? cylinder === 4 || cylinder === 8 :
+            preset.defines.has("V8_468") ? cylinder % 4 === 1 :
+            preset.defines.has("V2") ? cylinder <= 2 :
+            preset.defines.has("R6") ? cylinder === 6 :
+            preset.defines.has("R6_2") ? cylinder === 3 || cylinder === 6 : true;
+          knock.gain.value = 0.5 * s.dieselKnockVolumePercentage / 100 * dynamic *
+            (loud ? 1 : s.dieselKnockAdaptiveVolumePercentage / 100);
+        }
+      }
+      if (previous) previous.stop(shutdown);
+    }
+    for (const track of [rev, ...Object.values(extras)]) {
+      if (track) track.node.stop(shutdown);
+    }
+    if (sounds.shutdown) {
+      engineMix.gain.setValueAtTime(1, shutdown);
+      engineMix.gain.linearRampToValueAtTime(0, shutdown + Math.min(0.02, buffers.shutdown.duration));
+      idle.node.stop(shutdown + Math.min(0.02, buffers.shutdown.duration));
+      const shutdownSound = source("shutdown", shutdown, false);
+      shutdownSound.gain.value = 0.8 * s.shutdownVolumePercentage / 100;
+    } else {
+      for (let i = 0; i <= 20; i++) {
+        const time = shutdown + i * 0.1;
+        idle.node.playbackRate.setValueAtTime(1 / (1 + i * 0.2), time);
+        idle.gain.setValueAtTime(0.8 * s.idleVolumePercentage / 100 * s.engineIdleVolumePercentage / 100 / (1 + i), time);
+      }
+      idle.gain.linearRampToValueAtTime(0, shutdownEnd + 0.02);
+      idle.node.stop(shutdownEnd + 0.02);
+    }
+    if (sounds.parkingbrake) {
+      const brake = source("parkingbrake", shutdownEnd, false);
+      brake.gain.value = 0.5 * s.parkingBrakeVolumePercentage / 100;
+      end += buffers.parkingbrake.duration;
+    }
+    const reverseLabel = !sounds.reversing ? "Reversing (no sound selected)" :
+      s.reversingVolumePercentage === 0 ? "Reversing (beep muted in preset)" : "Reversing and beeping";
+    const hornLabel = !sounds.horn ? "Horn (no sound selected)" :
+      s.hornVolumePercentage === 0 ? "Horn (muted in preset)" : "Honking";
+    const phases = [[begin, "Starting"], [idleBegin, "Idling (5 seconds)"], [accelBegin, "Accelerating"],
+      [fullThrottle, "Full throttle (5 seconds)"], [decelBegin, "Decelerating"], [idleAgain, "Idling (5 seconds)"],
+      [reverseBegin, reverseLabel], [reverseEnd, "Returning to idle"], [hornBegin, hornLabel],
+      [shutdown, "Shutting down"], [shutdownEnd, "Parking brake"]];
+    playButton.disabled = true;
+    stopButton.disabled = false;
+    status.textContent = "Starting...";
+    phaseTimer = setInterval(() => {
+      if (ctx.currentTime >= end) {
+        stopPlayback();
+        playButton.disabled = false;
+        status.textContent = "Sequence finished. Ready to play again.";
+        return;
+      }
+      const current = phases.filter(phase => ctx.currentTime >= phase[0]).pop();
+      if (current) status.textContent = current[1] + "...";
+    }, 100);
+    ctx.resume().catch(error => {
+      if (context !== ctx) return;
+      stopPlayback();
+      playButton.disabled = false;
+      status.textContent = "Could not start audio: " + error.message;
+    });
+  } catch (error) {
+    stopPlayback();
+    playButton.disabled = false;
+    status.textContent = "Could not play vehicle: " + error.message;
+  }
+}
+
+vehicleInput.addEventListener("change", loadVehicle);
+soundsInput.addEventListener("change", loadVehicle);
+playButton.addEventListener("click", playSequence);
+stopButton.addEventListener("click", () => {
+  stopPlayback();
+  playButton.disabled = !vehicle;
+  status.textContent = "Stopped.";
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,234 @@
+<head>
+<script>
+"use strict";
+
+
+/** Decodes a .h file and returns a buffer.
+ *
+ *  @returns An array with sample rate and the buffer data.
+ */
+function headerToArray(headerText) {
+  const text = headerText.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, "");
+  const rate = /\b\w*sampleRate\s*=\s*(\d+)\s*;/i.exec(text);
+  const samples = /\b(?:signed\s+char|int8_t)\s+\w*samples\s*\[\s*\d*\s*\]\s*=\s*\{([^}]*)\}/i.exec(text);
+  if (!rate || Number(rate[1]) <= 0 || !samples) {
+    throw new Error("No sound sample and sample rate found. Select a sound .h file from src/vehicles/sounds.");
+  }
+
+  const values = samples[1].split(",");
+  if (values[values.length - 1].trim() === "") values.pop();
+  if (!values.length || values.some(value => !/^\s*-?\d+\s*$/.test(value) || Number(value) < -128 || Number(value) > 127)) {
+    throw new Error("The sound sample contains invalid 8-bit values.");
+  }
+
+  return [Number(rate[1]), values.map(value => Number(value) / 128)];
+}
+
+/** Adds an unsigned 8 bit value to the given byte buffer
+ *  at the given position.
+ */
+function addInt8(pos, buffer, value) {
+  buffer[pos] = value & 0xff;
+}
+
+
+/** Adds an unsigned 16 bit value to the given byte buffer
+ *  at the given position.
+ *
+ *  It's little endian.
+ */
+function addInt16(pos, buffer, value) {
+  addInt8(pos,     buffer, value);
+  addInt8(pos + 1, buffer, value >> 8);
+}
+
+
+/** Adds an unsigned 32 bit value to the given byte buffer
+ *  at the given position.
+ *
+ *  It's little endian.
+ */
+function addInt32(pos, buffer, value) {
+  addInt16(pos,     buffer, value);
+  addInt16(pos + 2, buffer, value >> 16);
+}
+
+
+/** Converts the given text (header/include) file to a wav array.
+ *
+ *  @param repeats: The number of times the audio sample is
+ *     repeated (put one after another).
+ */
+function toWav(headerText, repeats=1) {
+
+  const [sampleRate, buffer] = headerToArray(headerText);
+  if (!Number.isInteger(repeats) || repeats < 1 || repeats > 100) {
+    throw new Error("Number of repetitions must be an integer from 1 to 100.");
+  }
+
+  const bytesNo = 1;  // number of bytes per sample
+  const channels = 1;
+  const samplesNo = buffer.length * repeats;
+  const fileLength = samplesNo * bytesNo + 44;
+  
+  var buf = new Int8Array(fileLength);
+
+  // -- RIFF section
+  addInt8(0, buf, "R".charCodeAt(0));
+  addInt8(1, buf, "I".charCodeAt(0));
+  addInt8(2, buf, "F".charCodeAt(0));
+  addInt8(3, buf, "F".charCodeAt(0));
+  addInt32(4, buf, fileLength - 8)
+
+  // -- format section
+  addInt8(8,  buf, "W".charCodeAt(0));
+  addInt8(9,  buf, "A".charCodeAt(0));
+  addInt8(10, buf, "V".charCodeAt(0));
+  addInt8(11, buf, "E".charCodeAt(0));
+
+  addInt8(12, buf, "f".charCodeAt(0));
+  addInt8(13, buf, "m".charCodeAt(0));
+  addInt8(14, buf, "t".charCodeAt(0));
+  addInt8(15, buf, " ".charCodeAt(0));
+
+  addInt32(16, buf, 16); // format section length
+  addInt16(20, buf, 1);  // format type (PCM)
+  addInt16(22, buf, channels); // format type (PCM)
+  addInt32(24, buf, sampleRate);
+
+  const bitRate = bytesNo * channels * sampleRate;
+  addInt32(28, buf, bitRate);
+  addInt16(32, buf, bytesNo * channels);
+  addInt16(34, buf, bytesNo * 8);
+  
+  // -- data section
+  addInt8(36, buf, "d".charCodeAt(0));
+  addInt8(37, buf, "a".charCodeAt(0));
+  addInt8(38, buf, "t".charCodeAt(0));
+  addInt8(39, buf, "a".charCodeAt(0));
+
+  const dataSectionLength = bytesNo * samplesNo;
+  addInt32(40, buf, dataSectionLength); // data section length
+  let pos = 44;
+  for (let j = 0; j < repeats; j++) {
+    for (let i = 0; i < buffer.length; i++) {
+      if (bytesNo == 1) {
+        addInt8(pos, buf, Math.round(buffer[i] * (1 << 7) + (1 << 7)));
+        pos++;
+      } else if (bytesNo == 2) {
+        addInt16(pos, buf, Math.round(buffer[i] * (1 << 15)));
+        pos+=2;
+      } else if (bytesNo == 4) {
+        addInt32(pos, buf, Math.round(buffer[i] * (1 << 31)));
+        pos+=4;
+      }
+    }
+  }
+
+  return buf;
+}
+
+
+/** Called when the header file is loaded.
+ *
+ *  Converts the input file an set's the src of the audio element,
+ *  so that it be played back.
+ */
+let headerText = null;
+let audioUrl = null;
+
+function updateAudio() {
+  const audio = document.querySelector('#audio_control');
+  const status = document.querySelector('#status');
+  const download = document.querySelector('#audio_download');
+  audio.pause();
+  audio.removeAttribute('src');
+  audio.load();
+  if (audioUrl) URL.revokeObjectURL(audioUrl);
+  audioUrl = null;
+  download.hidden = true;
+  download.removeAttribute('href');
+  if (headerText === null) return;
+
+  try {
+    const repeats = Number(document.querySelector('#input_repeats').value);
+    const [sampleRate, samples] = headerToArray(headerText);
+    const wav = toWav(headerText, repeats);
+    audioUrl = URL.createObjectURL(new Blob([wav], {type: 'audio/wav'}));
+    audio.src = audioUrl;
+    audio.load();
+    download.href = audioUrl;
+    download.hidden = false;
+    status.textContent = `${sampleRate} Hz, ${(samples.length * repeats / sampleRate).toFixed(2)} seconds. Press play.`;
+  } catch (error) {
+    status.textContent = error.message;
+  }
+}
+
+
+/** Starts downloading and then converting the given file.
+ */
+function newFileSelected(event)
+{
+  const file = event.target.files[0];
+  if (!file) return;
+  headerText = null;
+  updateAudio();
+  document.querySelector('#status').textContent = "Reading file...";
+  const reader = new FileReader();
+  reader.onload = () => {
+    if (document.querySelector('#input_file').files[0] !== file) return;
+    headerText = reader.result;
+    updateAudio();
+  };
+  reader.onerror = () => {
+    if (document.querySelector('#input_file').files[0] === file) {
+      document.querySelector('#status').textContent = "Could not read the selected file.";
+    }
+  };
+  reader.readAsText(file);
+}
+
+</script>
+
+<style>
+	body {
+    font-family: arial;
+	}
+  legend {
+    background-color: #000;
+    color: #fff;
+    padding: 3px 6px;
+  }
+  input {
+    margin: 0.4rem;
+  }
+  fieldset {
+    width: fit-content;
+	  background-color: #eee;
+  }
+</style>
+
+</head>
+
+<body>
+  <fieldset>
+    <legend>Reverse audio converter</legend>
+    <label for="input_file">Input file:</label>
+    <input id="input_file" type="file" accept=".h" onchange="newFileSelected(event)"/>
+    <br />
+    <label for="input_repeats">Number of repetitions:</label>
+    <input id="input_repeats" type="number" min="1" max="100" value="1" oninput="updateAudio()"/>
+    <br />
+    <p id="status" role="status">Select a sound file to begin.</p>
+    <audio id="audio_control" controls></audio>
+    <br />
+    <a id="audio_download" download="sound.wav" hidden>Download audio</a>
+  </fieldset>
+
+  <small>
+    Ralf Engels for <a href="https://github.com/TheDIYGuy999/Rc_Engine_Sound_ESP32">ESP32 RC Engine Sound & Light Controller</a>
+  </small>
+
+</body>
+</html>
