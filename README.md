@@ -10,6 +10,46 @@ and on bitlunis Halloween example: https://github.com/bitluni/MotionPumpkin
 Wiring and software installation instructions see further down.
 Arduino IDE or Visual Studio Code (with Platform IO extension) are supported.
 
+## Firmware updates over Wi-Fi
+
+The controller's settings page can install an application firmware `.bin` over Wi-Fi.
+First install the OTA-capable firmware and `ota_partitions.csv` partition table over
+USB using PlatformIO (`pio run -e esp32dev -t upload`). This writes the new partition
+table and OTA metadata as well as the application. Do not use a full-flash erase if
+you want to retain saved settings; back them up first. The NVS partition remains at
+its existing location, but firmware that changes `eeprom_id` resets saved settings.
+The new layout removes SPIFFS, so any existing SPIFFS data will be lost.
+
+For subsequent updates, build for this project and select
+`.pio/build/esp32dev/firmware.bin` in the settings page's **Firmware update** section.
+This is the application image, not a merged full-flash image. Each OTA slot is
+0x1f0000 bytes (1.9375 MiB); other vehicle presets may build larger than the current
+one, so check that each image fits. Arduino IDE users must also flash the same
+partition layout over USB before using this feature.
+
+To build a separate OTA application image for every vehicle header (except the
+`00_Master.h` template), run `python tools/build_vehicles.py`. PlatformIO must be
+on your PATH or installed in its usual home directory. Files are written to `.pio/vehicle-firmware/` as
+`pb600-firmware-<vehicle header name>.bin`. To build specific vehicles instead,
+repeat `--vehicle`, for example `python tools/build_vehicles.py --vehicle
+PistenBully.h --vehicle generic6zylDiesel.h`. Use `--platformio <path>` if the
+PlatformIO executable is not on PATH. The script reports all failed builds and
+returns a nonzero exit code; a preset may fail to compile with the selected
+project settings or exceed the OTA slot size. Firmware images are not automatically installed.
+It uses the current project-wide remote, ESC and other settings for every vehicle;
+check their compatibility, wiring and saved settings before operating a model.
+For example, excavator-mode presets such as CaterpillarD6Dozer require a compatible
+excavator servo profile in `src/7_Servos.h`; otherwise their build may fail.
+The normal selection in `src/1_Vehicle.h` and normal build output are unchanged.
+
+**Disconnect power to all motors, ESCs and actuators before updating**, while keeping
+the ESP32 powered. The confirmation is not a hardware safety interlock. Unsaved
+settings are lost on restart. The controller's Wi-Fi access point is the access
+control: anyone connected can upload firmware, and the settings page uses HTTP.
+Use a strong Wi-Fi password and a trusted network. Image validation detects invalid
+images, but does not authenticate firmware. Automatic rollback after a faulty boot
+is not enabled; keep USB available for recovery.
+
 Video series: https://www.youtube.com/playlist?list=PLGO5EJJClJBCjIvu8frS7LrEU3H2Yz_so
 
 ************************************************************************

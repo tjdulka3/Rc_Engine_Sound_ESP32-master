@@ -17,7 +17,7 @@
    Arduino IDE is supported as well, but I recommend to use VS Code, because libraries and boards are managed automatically.
 */
 
-char codeVersion[] = "9.15.0-b8"; // Software revision.
+char codeVersion[] = "10.1.01"; // Software revision.
 
 //
 // =======================================================================================================
@@ -625,6 +625,8 @@ uint8_t broadcastAddress3[6];
 #define adr_eprom_transmission_servo_right 240
 #define adr_eprom_coupler_servo_left 244
 #define adr_eprom_coupelr_servo_right 248
+
+#define adr_eprom_soundVolumes 252 // 252 (2 bytes per entry of soundVolumeTable, max. 66 entries up to 383)
 
 #define adr_eprom_ssid 384     // 384 (64)
 #define adr_eprom_password 448 // 448 (64)
@@ -3365,12 +3367,45 @@ void eepromErase()
   eepromDebugRead();
 }
 
+// Sound volumes adjustable in the web interface "Sound" section ------
+struct SoundVolumeEntry
+{
+  const char *name;
+  volatile int *value;
+};
+
+SoundVolumeEntry soundVolumeTable[] = {
+    {"Engine start", &startVolumePercentage},
+    {"Engine idle", &idleVolumePercentage},
+    {"Engine rev", &revVolumePercentage},
+    {"Jake brake", &jakeBrakeVolumePercentage},
+    {"Diesel knock", &dieselKnockVolumePercentage},
+    {"Diesel knock (adaptive)", &dieselKnockAdaptiveVolumePercentage},
+    {"Turbo", &turboVolumePercentage},
+    {"Supercharger", &chargerVolumePercentage},
+    {"Wastegate", &wastegateVolumePercentage},
+    {"Cooling fan", &fanVolumePercentage},
+    {"Horn", &hornVolumePercentage},
+    {"Siren", &sirenVolumePercentage},
+    {"Brake", &brakeVolumePercentage},
+    {"Parking brake", &parkingBrakeVolumePercentage},
+    {"Shifting", &shiftingVolumePercentage},
+    {"Sound 1", &sound1VolumePercentage},
+    {"Reversing beep", &reversingVolumePercentage},
+    {"Indicator", &indicatorVolumePercentage},
+    {"Out of fuel / battery warning", &outOfFuelVolumePercentage},
+};
+const int soundVolumeCount = sizeof(soundVolumeTable) / sizeof(soundVolumeTable[0]);
+
 // Init new board with the default values you want ------
 void eepromInit()
 {
   if (EEPROM.read(adr_eprom_init) != eeprom_id)
   { // Only do init, if ID has changed!
     EEPROM.write(adr_eprom_init, eeprom_id);
+
+    for (int i = 0; i < soundVolumeCount; i++)
+      EEPROM.writeUShort(adr_eprom_soundVolumes + 2 * i, *soundVolumeTable[i].value); // Vehicle default volumes
 
     EEPROM.write(adr_eprom_useTrailer1, defaultUseTrailer1);
     EEPROM.write(adr_eprom_Trailer1Mac0, defaultBroadcastAddress1[0]); // Should always be 0xFE!
@@ -3521,6 +3556,9 @@ void eepromWrite()
   EEPROM.writeUShort(adr_eprom_coupler_servo_left, CH4L);  // Trailer coupler servo left (locked)
   EEPROM.writeUShort(adr_eprom_coupelr_servo_right, CH4R); // Trailer coupler servo right (unlocked)
 
+  for (int i = 0; i < soundVolumeCount; i++)
+    EEPROM.writeUShort(adr_eprom_soundVolumes + 2 * i, *soundVolumeTable[i].value); // Sound volumes
+
   writeStringToEEPROM(adr_eprom_ssid, ssid);
   writeStringToEEPROM(adr_eprom_password, password);
   writeStringToEEPROM(adr_eprom_selectedVehicle, selectedVehicle);
@@ -3572,6 +3610,7 @@ void eepromRead()
   neopixelMode = EEPROM.readUShort(adr_eprom_neopixelMode); // Neopixel animation mode
 
   cabLightsBrightness = EEPROM.readUShort(adr_eprom_cabLightBrightness);                // Cab lights brightness usually 255
+  rearlightDimmedBrightness = EEPROM.readUShort(adr_eprom_rearLightDimmedBrightness);   // Taillight brightness while not braking
   rearlightParkingBrightness = EEPROM.readUShort(adr_eprom_tailLightParkingBrightness); // Taillight brightness, if sidelights only are on. 3 - 5, 0 for US mode
   headlightParkingBrightness = EEPROM.readUShort(adr_eprom_headLightParkingBrightness); // Headlight brightness, if sidelights only are on. 3 - 5, 0 for US mode
   sideLightsBrightness = EEPROM.readUShort(adr_eprom_sideLightBrightness);              // Sidelights brightness about 100 - 200
@@ -3598,6 +3637,9 @@ void eepromRead()
 
   CH4L = EEPROM.readUShort(adr_eprom_coupler_servo_left);  // Trailer coupler servo left (locked)
   CH4R = EEPROM.readUShort(adr_eprom_coupelr_servo_right); // Trailer coupler servo right (unlocked)
+
+  for (int i = 0; i < soundVolumeCount; i++)
+    *soundVolumeTable[i].value = EEPROM.readUShort(adr_eprom_soundVolumes + 2 * i); // Sound volumes
 
   readStringFromEEPROM(adr_eprom_ssid, &ssid);
   readStringFromEEPROM(adr_eprom_password, &password);

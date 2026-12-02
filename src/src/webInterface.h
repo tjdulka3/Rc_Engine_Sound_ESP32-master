@@ -1,5 +1,267 @@
 
 #include <Arduino.h>
+#include <Update.h>
+#include <esp_ota_ops.h>
+
+// Keep the order stable: the import request sends these values in this order.
+#define CONFIG_FIELDS(X) \
+  X(useTrailer1, 0, 1) X(useTrailer2, 0, 1) X(useTrailer3, 0, 1) \
+  X(broadcastAddress1[0], 0, 255) X(broadcastAddress1[1], 0, 255) X(broadcastAddress1[2], 0, 255) \
+  X(broadcastAddress1[3], 0, 255) X(broadcastAddress1[4], 0, 255) X(broadcastAddress1[5], 0, 255) \
+  X(broadcastAddress2[0], 0, 255) X(broadcastAddress2[1], 0, 255) X(broadcastAddress2[2], 0, 255) \
+  X(broadcastAddress2[3], 0, 255) X(broadcastAddress2[4], 0, 255) X(broadcastAddress2[5], 0, 255) \
+  X(broadcastAddress3[0], 0, 255) X(broadcastAddress3[1], 0, 255) X(broadcastAddress3[2], 0, 255) \
+  X(broadcastAddress3[3], 0, 255) X(broadcastAddress3[4], 0, 255) X(broadcastAddress3[5], 0, 255) \
+  X(hazardsWhile5thWheelUnlocked, 0, 1) X(xenonLights, 0, 1) X(separateFullBeam, 0, 1) \
+  X(indicatorsAsSidemarkers, 0, 1) X(flickeringWileCranking, 0, 1) X(swap_L_R_indicators, 0, 1) \
+  X(noCabLights, 0, 1) X(noFogLights, 0, 1) X(ledIndicators, 0, 1) X(flashingBlueLight, 0, 1) \
+  X(neopixelMode, 1, 5) \
+  X(cabLightsBrightness, 0, 255) X(rearlightDimmedBrightness, 0, 255) \
+  X(rearlightParkingBrightness, 0, 255) X(headlightParkingBrightness, 0, 255) \
+  X(sideLightsBrightness, 0, 255) X(reversingLightBrightness, 0, 255) X(fogLightBrightness, 0, 255) \
+  X(escPulseSpan, 500, 1200) X(escTakeoffPunch, 0, 150) X(escReversePlus, 0, 220) \
+  X(crawlerEscRampTime, 0, 20) X(globalAccelerationPercentage, 1, 200) \
+  X(brakeMargin, 0, 20) X(RZ7886_FREQUENCY, 200, 1000) X(RZ7886_DRAGBRAKE_DUTY, 0, 100) \
+  X(CH1L, 600, 2200) X(CH1C, 600, 2200) X(CH1R, 600, 2200) \
+  X(CH2L, 600, 2200) X(CH2C, 600, 2200) X(CH2R, 600, 2200) X(CH4L, 600, 2200) X(CH4R, 600, 2200)
+
+#define CONFIG_COUNT_FIELD(field, minimum, maximum) + 1
+const size_t configFieldCount = 0 CONFIG_FIELDS(CONFIG_COUNT_FIELD);
+#undef CONFIG_COUNT_FIELD
+
+// Reads one decimal value and its separator; the last value ends at the end of the string.
+bool readConfigValue(const String &data, size_t &position, uint32_t maximum, uint32_t &value)
+{
+  value = 0;
+  size_t start = position;
+  while (position < data.length() && data[position] >= '0' && data[position] <= '9')
+  {
+    uint32_t digit = data[position++] - '0';
+    if (value > maximum / 10 || (value == maximum / 10 && digit > maximum % 10))
+      return false;
+    value = value * 10 + digit;
+  }
+  if (position == start)
+    return false;
+  if (position < data.length() && data[position] != ',')
+    return false;
+  position++;
+  return true;
+}
+
+void printConfigJsonString(WiFiClient &client, const char *text)
+{
+  client.print('"');
+  while (*text)
+  {
+    unsigned char c = *text++;
+    if (c == '"' || c == '\\')
+      client.print('\\');
+    if (c < 0x20)
+      client.printf("\\u%04x", c);
+    else
+      client.print((char)c);
+  }
+  client.print('"');
+}
+
+void sendConfigJson(WiFiClient &client)
+{
+  client.println("HTTP/1.1 200 OK");
+  client.println("Content-Type: application/json");
+  client.println("Cache-Control: no-store");
+  client.println("Connection: close");
+  client.println();
+  client.print("{\"version\":1,\"settings\":{");
+#define CONFIG_PRINT_FIELD(field, minimum, maximum) client.printf("\"%s\":%lu,", #field, (unsigned long)(field));
+  CONFIG_FIELDS(CONFIG_PRINT_FIELD)
+#undef CONFIG_PRINT_FIELD
+  client.print("\"sounds\":{");
+  for (int i = 0; i < soundVolumeCount; ++i)
+  {
+    if (i) client.print(',');
+    printConfigJsonString(client, soundVolumeTable[i].name);
+    client.printf(":%d", *soundVolumeTable[i].value);
+  }
+  client.print("}}}");
+}
+
+bool applyConfigValues(const String &data)
+{
+  const size_t maxSounds = 66;
+  if (soundVolumeCount > maxSounds || data.length() > 2048)
+    return false;
+  uint32_t values[configFieldCount + maxSounds];
+  size_t position = 0, index = 0;
+#define CONFIG_READ_FIELD(field, minimum, maximum) \
+  if (!readConfigValue(data, position, maximum, values[index]) || values[index] < minimum) return false; \
+  ++index;
+  CONFIG_FIELDS(CONFIG_READ_FIELD)
+#undef CONFIG_READ_FIELD
+  for (int i = 0; i < soundVolumeCount; ++i)
+    if (!readConfigValue(data, position, 1000, values[index++]))
+      return false;
+  if (position != data.length() + 1)
+    return false;
+  index = 0;
+  uint8_t previousNeopixelMode = neopixelMode;
+#define CONFIG_APPLY_FIELD(field, minimum, maximum) field = values[index++];
+  CONFIG_FIELDS(CONFIG_APPLY_FIELD)
+#undef CONFIG_APPLY_FIELD
+  for (int i = 0; i < soundVolumeCount; ++i)
+    *soundVolumeTable[i].value = values[index++];
+  if (neopixelMode != previousNeopixelMode)
+    setupNeopixel();
+  return true;
+}
+
+void sendFirmwareResponse(WiFiClient &client, const char *status, const String &message)
+{
+  Serial.println("Firmware update: " + message);
+  client.println(String("HTTP/1.1 ") + status);
+  client.println("Content-Type: text/plain; charset=utf-8");
+  client.println("Cache-Control: no-store");
+  client.println("Connection: close");
+  client.printf("Content-Length: %u\r\n", (unsigned)(message.length() + 2));
+  client.println();
+  client.println(message);
+}
+
+bool firmwareContentLength(const String &request, size_t &length)
+{
+  String lower = request;
+  lower.toLowerCase();
+  const String key = "\r\ncontent-length:";
+  int start = lower.indexOf(key);
+  if (start < 0 || lower.indexOf(key, start + key.length()) >= 0 ||
+      lower.indexOf("\r\ntransfer-encoding:") >= 0)
+    return false;
+  start += key.length();
+  int end = lower.indexOf("\r\n", start);
+  if (end < 0)
+    return false;
+  String value = lower.substring(start, end);
+  value.trim();
+  if (!value.length())
+    return false;
+  length = 0;
+  for (size_t i = 0; i < value.length(); ++i)
+  {
+    if (value[i] < '0' || value[i] > '9')
+      return false;
+    unsigned digit = value[i] - '0';
+    if (length > (SIZE_MAX - digit) / 10)
+      return false;
+    length = length * 10 + digit;
+  }
+  return length > 0;
+}
+
+void handleFirmwareUpload(WiFiClient &client, const String &request)
+{
+  String lower = request;
+  lower.toLowerCase();
+  if (lower.indexOf("\r\nx-firmware-confirm: disconnected\r\n") < 0)
+  {
+    sendFirmwareResponse(client, "403 Forbidden", "Confirm motor power is disconnected before updating.");
+    return;
+  }
+
+  size_t length;
+  if (!firmwareContentLength(request, length))
+  {
+    sendFirmwareResponse(client, "400 Bad Request", "A valid firmware content length is required.");
+    return;
+  }
+  if (length < 32)
+  {
+    sendFirmwareResponse(client, "400 Bad Request", "Firmware image is too small.");
+    return;
+  }
+  const esp_partition_t *running = esp_ota_get_running_partition();
+  const esp_partition_t *target = esp_ota_get_next_update_partition(nullptr);
+  if (!running || !target || running->address == target->address ||
+      (running->address < target->address + target->size &&
+       target->address < running->address + running->size))
+  {
+    sendFirmwareResponse(client, "409 Conflict", "No separate OTA slot. Install the OTA partition table over USB first.");
+    return;
+  }
+  if (length > target->size)
+  {
+    sendFirmwareResponse(client, "413 Payload Too Large", "Firmware is larger than the inactive OTA slot.");
+    return;
+  }
+
+  // Sound playback interrupts access flash; pause them while writing it.
+  bool variableWasRunning = variableTimer && timerStarted(variableTimer);
+  bool fixedWasRunning = fixedTimer && timerStarted(fixedTimer);
+  if (variableWasRunning) timerStop(variableTimer);
+  if (fixedWasRunning) timerStop(fixedTimer);
+
+  String error;
+  if (!Update.begin(length, U_FLASH))
+    error = String("Could not begin update: ") + Update.errorString();
+  else
+  {
+    uint8_t buffer[1024];
+    size_t received = 0;
+    unsigned long started = millis(), lastData = started;
+    while (received < length)
+    {
+      if (millis() - started > 300000)
+      {
+        error = "Firmware upload took too long.";
+        break;
+      }
+      int available = client.available();
+      if (available > 0)
+      {
+        size_t count = min((size_t)available, min(sizeof(buffer), length - received));
+        int readCount = client.read(buffer, count);
+        if (readCount <= 0)
+        {
+          error = "Failed to read firmware upload.";
+          break;
+        }
+        lastData = millis();
+        if (Update.write(buffer, readCount) != (size_t)readCount)
+        {
+          error = String("Firmware write failed: ") + Update.errorString();
+          break;
+        }
+        received += readCount;
+      }
+      else if (!client.connected() || millis() - lastData > 15000)
+      {
+        error = "Firmware upload disconnected or timed out.";
+        break;
+      }
+      else
+        delay(1);
+      rtc_wdt_feed();
+    }
+
+    if (!error.length() && !Update.end())
+      error = String("Firmware verification failed: ") + Update.errorString();
+    if (error.length() && Update.isRunning())
+      Update.abort();
+  }
+
+  if (error.length())
+  {
+    if (variableWasRunning) timerStart(variableTimer);
+    if (fixedWasRunning) timerStart(fixedTimer);
+    sendFirmwareResponse(client, "400 Bad Request", error);
+    return;
+  }
+
+  sendFirmwareResponse(client, "200 OK", "Firmware installed. Controller restarting.");
+  delay(250);
+  client.stop();
+  delay(250);
+  ESP.restart();
+}
 
 //
 // =======================================================================================================
@@ -42,7 +304,31 @@ void webInterface()
             if (currentLine.length() == 0)
             {
               // Check for save request
-              if (header.indexOf("GET /save/on") >= 0)
+              if (header.startsWith("POST /firmware HTTP/"))
+              {
+                handleFirmwareUpload(client, header);
+              }
+              else if (header.startsWith("GET /config.json "))
+              {
+                sendConfigJson(client);
+              }
+              else if (header.startsWith("POST /config/apply?"))
+              {
+                int start = strlen("POST /config/apply?");
+                int end = header.indexOf(' ', start);
+                String lowerHeader = header;
+                lowerHeader.toLowerCase();
+                bool applied = lowerHeader.indexOf("\r\nx-config-import: 1\r\n") >= 0 &&
+                               end >= start && applyConfigValues(header.substring(start, end));
+                client.println(applied ? "HTTP/1.1 200 OK" : "HTTP/1.1 400 Bad Request");
+                client.println("Content-Type: text/plain");
+                client.println("Cache-Control: no-store");
+                client.println("Connection: close");
+                client.println();
+                client.println(applied ? "Configuration applied" : "Invalid configuration");
+                Serial.println(applied ? "Configuration applied from file." : "Invalid configuration rejected.");
+              }
+              else if (header.indexOf("GET /save/on") >= 0)
               {
                 // Send redirect response
                 client.println("HTTP/1.1 302 Found");
@@ -72,35 +358,44 @@ void webInterface()
               // CSS styles for buttons
 
 #if defined MODERN_CSS // The modern CSS with scaling for better adaption between different devices
-              client.println("<style>html { font-family: Verdana, Helvetica, sans-serif; display: inline-block; margin: 0px auto; text-align: center; color: #0009ff; background-color: #f2f2f2;}");
+              // Dark glass style, taken from web-setup/index.html
+              client.println("<style>*{box-sizing:border-box}");
+              client.println("html{min-height:100%;background:#000}");
+              client.println("body{margin:0 auto;max-width:720px;padding:24px 16px 48px;text-align:center;color:#fff;font-family:-apple-system,BlinkMacSystemFont,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased;");
+              client.println("background:radial-gradient(circle at 10% 15%,rgba(255,45,120,.45),rgba(255,45,120,0) 50%),radial-gradient(circle at 90% 40%,rgba(91,60,255,.45),rgba(91,60,255,0) 55%),radial-gradient(circle at 40% 100%,rgba(0,194,255,.4),rgba(0,194,255,0) 50%) fixed #000;}");
               // Text
-              client.println("h1 {font-size: clamp(1.5rem, 2.5vw, 2.5rem);}");
-              client.println("h2 {font-size: clamp(1.3rem, 2.0vw, 2.0rem);}");
-              client.println("p {font-size: clamp(1rem, 1.5vw, 1.5rem); color: black; }");
-              client.println("label {font-size: clamp(1rem, 1.5vw, 1.5rem); color: black; }");
-              client.println("a {font-size: clamp(1rem, 1.5vw, 1.5rem); color: black; cursor: pointer; text-decoration: underline;}");
+              client.println("h1{font-size:clamp(1.5rem,2.5vw,2rem);font-weight:800;letter-spacing:-.01em;margin:16px 0}");
+              client.println("h2{font-size:13px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:rgba(255,255,255,.55)}");
+              client.println("p,label{font-size:clamp(1rem,1.5vw,1.2rem);line-height:1.55;color:rgba(255,255,255,.85)}");
+              client.println("a{color:#fff;cursor:pointer;text-decoration-color:rgba(255,255,255,.4);text-underline-offset:3px}");
+              client.println("hr{border:0;border-top:1px solid rgba(255,255,255,.1);margin:18px 0}");
               // Two columns for checkboxes
-              client.println(".multiColumn {display: inline-block; width: 49%; text-align: left; vertical-align: top;}");
+              client.println(".multiColumn{display:inline-block;width:49%;text-align:left;vertical-align:top}");
               // Checkbox
-              client.println("input[type=\"checkbox\"] {cursor: pointer; zoom: 1.5;}");
+              client.println("input[type=checkbox]{cursor:pointer;zoom:1.5;accent-color:#fff}");
               // Slider
-              client.println(".slider { -webkit-appearance: none; width: 95%; height: 25px; background: #d3d3d3; outline: none; border: clamp(0.15rem, 0.15vw, 0.3rem) solid black; margin: 5px; border-radius: 10px;}");
-              client.println(".slider::-webkit-slider-thumb { -webkit-appearance: none; cursor: pointer; width: 95%; width: 35px; height: 35px; background: #66ffcc; outline: none; border: clamp(0.15rem, 0.15vw, 0.3rem) solid black; border-radius: 10px;}");
-              client.println(".sliderServo1::-webkit-slider-thumb { background: #ff9999;}");
-              client.println(".sliderServo2::-webkit-slider-thumb { background: #99ccff;}");
-              client.println(".sliderServo3::-webkit-slider-thumb { background: #ffbb99;}");
-              client.println(".sliderLed::-webkit-slider-thumb { background: #ffff99;}");
+              client.println(".slider{-webkit-appearance:none;appearance:none;width:95%;height:28px;background:transparent;cursor:pointer;margin:5px}");
+              client.println(".slider::-webkit-slider-runnable-track{height:6px;border-radius:999px;background:rgba(255,255,255,.14)}");
+              client.println(".slider::-webkit-slider-thumb{-webkit-appearance:none;width:22px;height:22px;margin-top:-8px;border-radius:50%;background:#fff;box-shadow:0 1px 6px rgba(0,0,0,.5)}");
+              client.println(".slider::-moz-range-track{height:6px;border-radius:999px;background:rgba(255,255,255,.14)}");
+              client.println(".slider::-moz-range-thumb{width:22px;height:22px;border:0;border-radius:50%;background:#fff}");
+              client.println(".sliderServo1::-webkit-slider-thumb{background:#ff7a9f}");
+              client.println(".sliderServo2::-webkit-slider-thumb{background:#7ac8ff}");
+              client.println(".sliderServo3::-webkit-slider-thumb{background:#ffb47a}");
+              client.println(".sliderLed::-webkit-slider-thumb{background:#ffe97a}");
               // Collapsible
-              client.println(".collapsible {background-color: #888; color: white;cursor: pointer; padding: 10px; width: 100%; border: none; text-align: center; outline: none; font-size: clamp(1rem, 1.5vw, 1.5rem); font-weight: bold;)}");
-              client.println(".active, .collapsible:hover {background-color: #555;}");
-              client.println(".content { display: none;}");
+              client.println(".collapsible{background:rgba(20,20,28,.55);color:#fff;cursor:pointer;padding:12px;width:100%;border:1px solid rgba(255,255,255,.14);border-radius:14px;text-align:center;outline:none;font-size:clamp(1rem,1.5vw,1.2rem);font-weight:700;-webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px)}");
+              client.println(".active,.collapsible:hover{background:rgba(255,255,255,.18)}");
+              client.println(".content{display:none;margin-top:10px;padding:8px 14px;border-radius:20px;background:rgba(20,20,28,.55);border:1px solid rgba(255,255,255,.1);-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px)}");
               // Textbox
-              client.println(".textbox {cursor: pointer; border: clamp(0.15rem, 0.15vw, 0.3rem) solid black; font-size: clamp(1rem, 2vw, 2rem); padding: clamp(0.2rem, 1vw, 1rem); text-align: center; border-radius: 10px;}");
+              client.println(".textbox{border:1px solid rgba(255,255,255,.2);background:rgba(0,0,0,.35);color:#fff;font-size:clamp(1rem,2vw,1.4rem);padding:8px 12px;text-align:center;border-radius:12px}");
               // Buttons
-              client.println(".buttonGreen {background-color: #4CAF50; color: white;}");
-              client.println(".buttonRed {background-color: #ff0000; color: white;}");
-              client.println(".buttonGrey {background-color: #7A7A7A; color: black;}");
-              client.println(".button { cursor: pointer; border: clamp(0.15rem, 0.15vw, 0.3rem) solid black; padding: clamp(0.2rem, 1vw, 1rem); margin: clamp(0.2rem, 1vw, 1rem); font-size: clamp(1rem, 2vw, 2rem); width: 95%; border-radius: 10px;");
+              client.println(".buttonGreen{background:#3ddc84;color:#000}");
+              client.println(".buttonRed{background:#ff3b5c;color:#fff}");
+              client.println(".buttonGrey{background:rgba(255,255,255,.12);color:#fff}");
+              client.println(".button{cursor:pointer;border:1px solid rgba(255,255,255,.16);padding:10px 14px;margin:8px 0;font-size:clamp(1rem,2vw,1.4rem);font-weight:600;font-family:inherit;width:95%;border-radius:999px;color:#fff;background:rgba(255,255,255,.12)}");
+              client.println(".button:hover{filter:brightness(1.2)}");
+              client.println("select.button option{color:#000}");
 
               client.println("</style></head>");
 
@@ -1401,6 +1696,181 @@ void webInterface()
               }
 
               client.println("</div>");
+
+              client.println("<hr>"); // Sound settings ===================================================================================================================================================
+
+              client.println("<button type=\"button\" class=\"collapsible\">Sound settings</button>");
+              client.println("<div class=\"content\">");
+
+              // Volume sliders (Vol0 ... VolN), one per entry of soundVolumeTable ----------------------------------
+              for (int i = 0; i < soundVolumeCount; i++)
+              { 
+                valueString = String(*soundVolumeTable[i].value, DEC);
+                client.println("<p>" + String(soundVolumeTable[i].name) + " volume (%): <span id=\"textVol" + String(i) + "Value\">" + valueString + "</span><br>");
+                client.println("<input type=\"range\" min=\"0\" max=\"600\" step=\"5\" class=\"slider\" id=\"Vol" + String(i) + "Input\" onchange=\"VolChange(" + String(i) + ", this.value)\" value=\"" + valueString + "\" /></p>");
+              }
+              client.println("<script> function VolChange(idx, pos) { ");
+              client.println("document.getElementById(\"textVol\" + idx + \"Value\").innerHTML = pos;");
+              client.println("var xhr = new XMLHttpRequest();");
+              client.println("xhr.open('GET', \"/?Vol\" + idx + \"=\" + pos + \"&\", true);");
+              client.println("xhr.send(); } </script>");
+
+              if (header.indexOf("GET /?Vol") >= 0)
+              {
+                int volStart = header.indexOf("GET /?Vol") + 9;
+                int volEq = header.indexOf('=', volStart);
+                pos2 = header.indexOf('&', volEq);
+                if (volEq > volStart && pos2 > volEq)
+                {
+                  int volIndex = header.substring(volStart, volEq).toInt();
+                  if (volIndex >= 0 && volIndex < soundVolumeCount)
+                  {
+                    *soundVolumeTable[volIndex].value = constrain(header.substring(volEq + 1, pos2).toInt(), 0, 600);
+                    Serial.println(String(soundVolumeTable[volIndex].name) + " volume = " + String(*soundVolumeTable[volIndex].value));
+                  }
+                }
+              }
+
+              client.println("</div>");
+
+              client.println("<hr>");
+              client.println("<button type=\"button\" class=\"collapsible\">Firmware update</button>");
+              client.println("<div class=\"content\">");
+              client.println("<p>Upload an ESP32 application firmware.bin built for this controller and OTA partition layout. Do not upload a merged flash image.</p>");
+              client.println("<p><b>Disconnect power to all motors, ESCs and actuators before updating; keep the ESP32 powered. Software cannot verify they are disconnected.</b></p>");
+              client.println("<p>Unsaved settings will be lost on restart. Only update while stationary. Anyone on the controller's Wi-Fi can install firmware.</p>");
+              client.println("<p><label><input type=\"checkbox\" id=\"firmwareSafe\"> I have disconnected motor, ESC and actuator power.</label></p>");
+              client.println("<p><label for=\"firmwareFile\">Application firmware (.bin):</label><br><input type=\"file\" id=\"firmwareFile\" accept=\".bin,application/octet-stream\"></p>");
+              client.println("<p><button type=\"button\" class=\"button\" id=\"firmwareUpload\">Install firmware</button></p>");
+              client.println("<progress id=\"firmwareProgress\" max=\"100\" value=\"0\" hidden></progress>");
+              client.println("<p id=\"firmwareStatus\" role=\"status\" aria-live=\"polite\"></p>");
+              client.println("</div>");
+              client.println(R"OTA(<script>
+              (function() {
+                const button = document.getElementById('firmwareUpload');
+                const status = document.getElementById('firmwareStatus');
+                const progress = document.getElementById('firmwareProgress');
+                let uploading = false;
+                window.addEventListener('beforeunload', function(event) {
+                  if (uploading) { event.preventDefault(); event.returnValue = ''; }
+                });
+                button.addEventListener('click', async function() {
+                  const file = document.getElementById('firmwareFile').files[0];
+                  if (!document.getElementById('firmwareSafe').checked) {
+                    status.textContent = 'Disconnect motor, ESC and actuator power and confirm above.';
+                    return;
+                  }
+                  if (!file || !file.name.toLowerCase().endsWith('.bin') || !file.size) {
+                    status.textContent = 'Choose a non-empty application .bin file.';
+                    return;
+                  }
+                  if (!confirm('Install this firmware? Keep the ESP32 powered and motor power disconnected. Unsaved settings will be lost.')) return;
+                  uploading = true; button.disabled = true; progress.hidden = false; progress.value = 0;
+                  try {
+                    const first = new Uint8Array(await file.slice(0, 1).arrayBuffer());
+                    if (first[0] !== 0xe9) throw new Error('Not an ESP32 application image. Do not use a merged flash image.');
+                    await new Promise(function(resolve, reject) {
+                      const xhr = new XMLHttpRequest();
+                      xhr.open('POST', '/firmware', true);
+                      xhr.timeout = 360000;
+                      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+                      xhr.setRequestHeader('X-Firmware-Confirm', 'disconnected');
+                      xhr.upload.onprogress = function(event) {
+                        if (event.lengthComputable) {
+                          progress.value = Math.round(event.loaded * 100 / event.total);
+                          status.textContent = progress.value === 100 ? 'Upload sent; verifying firmware...' : 'Uploading: ' + progress.value + '%';
+                        }
+                      };
+                      xhr.onload = function() {
+                        if (xhr.status === 200) resolve();
+                        else reject(new Error(xhr.responseText || ('HTTP ' + xhr.status)));
+                      };
+                      xhr.onerror = function() { reject(new Error('Connection lost. Check the controller before retrying; it may have restarted.')); };
+                      xhr.ontimeout = function() { reject(new Error('Upload timed out. Check the controller before retrying; it may have restarted.')); };
+                      xhr.onabort = function() { reject(new Error('Upload canceled.')); };
+                      xhr.send(file);
+                    });
+                    status.textContent = 'Firmware installed. Wait for the controller to restart, reconnect Wi-Fi and reload this page.';
+                  } catch (error) {
+                    status.textContent = 'Update failed: ' + error.message;
+                    button.disabled = false;
+                  } finally { uploading = false; }
+                });
+              })();
+              </script>)OTA");
+
+              client.println("<hr>");
+              client.println("<button type=\"button\" class=\"collapsible\">Config file load / save</button>");
+              client.println("<div class=\"content\">");
+              client.println("<p>Back up or restore settings as JSON. Wi-Fi name and password are not included.</p>");
+              client.println("<label for=\"configFilename\">Filename:</label><br>");
+              client.println("<input type=\"text\" id=\"configFilename\" class=\"textbox\" value=\"pb600-config.json\" maxlength=\"128\">");
+              client.println("<p><button type=\"button\" class=\"button\" id=\"configDownload\">Download configuration</button></p>");
+              client.println("<p><label for=\"configUpload\">Choose configuration file:</label><br><input type=\"file\" id=\"configUpload\" accept=\".json,application/json\"></p>");
+              client.println("<p><button type=\"button\" class=\"button\" id=\"configLoad\">Load configuration</button></p>");
+              client.println("<p id=\"configStatus\" role=\"status\" aria-live=\"polite\"></p>");
+              client.println("<p>Loading applies settings immediately. Use Save settings &amp; restart below to keep them.</p>");
+              client.println("</div>");
+
+              client.println(R"CONFIG(<script>
+              (function() {
+                const status = document.getElementById('configStatus');
+                const download = document.getElementById('configDownload');
+                const load = document.getElementById('configLoad');
+                function busy(value) { download.disabled = value; load.disabled = value; }
+                async function currentConfig() {
+                  const response = await fetch('/config.json', {cache: 'no-store'});
+                  if (!response.ok) throw new Error('Could not read settings from controller.');
+                  return response.json();
+                }
+                function sameKeys(a, b) {
+                  return a && typeof a === 'object' && !Array.isArray(a) &&
+                    Object.keys(a).length === Object.keys(b).length &&
+                    Object.keys(b).every(key => Object.prototype.hasOwnProperty.call(a, key));
+                }
+                download.addEventListener('click', async function() {
+                  busy(true); status.textContent = '';
+                  try {
+                    let name = document.getElementById('configFilename').value.trim();
+                    if (!name || /[\\/:*?"<>|]/.test(name)) throw new Error('Enter a valid filename.');
+                    if (!/\.json$/i.test(name)) name += '.json';
+                    const config = await currentConfig();
+                    const url = URL.createObjectURL(new Blob([JSON.stringify(config, null, 2)], {type:'application/json'}));
+                    const link = document.createElement('a');
+                    link.href = url; link.download = name; document.body.appendChild(link);
+                    link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+                    status.textContent = 'Configuration downloaded.';
+                  } catch (error) { status.textContent = 'Download failed: ' + error.message; }
+                  finally { busy(false); }
+                });
+                load.addEventListener('click', async function() {
+                  busy(true); status.textContent = '';
+                  try {
+                    const file = document.getElementById('configUpload').files[0];
+                    if (!file) throw new Error('Choose a JSON file first.');
+                    if (file.size > 32768) throw new Error('Configuration file is too large.');
+                    const saved = JSON.parse(await file.text());
+                    const current = await currentConfig();
+                    if (!sameKeys(saved, current) || saved.version !== 1 ||
+                        !sameKeys(saved.settings, current.settings) ||
+                        !sameKeys(saved.settings.sounds, current.settings.sounds))
+                      throw new Error('Incompatible configuration file.');
+                    const keys = Object.keys(current.settings).filter(key => key !== 'sounds');
+                    const values = keys.map(key => saved.settings[key])
+                      .concat(Object.keys(current.settings.sounds).map(key => saved.settings.sounds[key]));
+                    if (!values.every(value => Number.isInteger(value) && value >= 0 && value <= 65535))
+                      throw new Error('Configuration contains invalid values.');
+                    const response = await fetch('/config/apply?' + values.join(','), {
+                      method:'POST', headers:{'X-Config-Import':'1'}, cache:'no-store'
+                    });
+                    if (!response.ok) throw new Error('Controller rejected the configuration.');
+                    alert('Configuration applied. Use Save settings & restart to keep it.');
+                    location.reload();
+                  } catch (error) { status.textContent = 'Load failed: ' + error.message; }
+                  finally { busy(false); }
+                });
+              })();
+              </script>)CONFIG");
 
               client.println("<hr>"); // Horizontal line ===================================================================================================================================================
 

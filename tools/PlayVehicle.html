@@ -28,7 +28,7 @@
     <p id="status" role="status">Select a vehicle preset and the sounds folder.</p>
     <div id="details"></div>
   </fieldset>
-  <p>Sequence: startup, idle for 5 seconds, accelerate for 5 seconds, hold full throttle for 5 seconds, decelerate for 5 seconds, idle for 5 seconds, reverse with beeping for 5 seconds, return to idle, honk, then shut down. The return to idle takes at least 2 seconds. This is an approximation of the firmware, not an ESP32 emulator.</p>
+  <p>Sequence: startup, idle for 5 seconds, accelerate for 10 seconds, hold full throttle for 5 seconds, decelerate for 10 seconds, idle for 5 seconds, reverse with beeping for 5 seconds, return to idle, honk, then shut down. The return to idle takes at least 2 seconds. This is an approximation of the firmware, not an ESP32 emulator.</p>
 
 <script>
 "use strict";
@@ -238,9 +238,9 @@ function playSequence() {
     const begin = ctx.currentTime + 0.1;
     const idleBegin = begin + buffers.start.duration;
     const accelBegin = idleBegin + 5;
-    const fullThrottle = accelBegin + 5;
+    const fullThrottle = accelBegin + 10;
     const decelBegin = fullThrottle + 5;
-    const idleAgain = decelBegin + 5;
+    const idleAgain = decelBegin + 10;
     const reverseBegin = idleAgain + 5;
     const reverseEnd = reverseBegin + 5;
     const hornBegin = reverseEnd + (buffers.decel ? Math.max(2, buffers.decel.duration) : 2);

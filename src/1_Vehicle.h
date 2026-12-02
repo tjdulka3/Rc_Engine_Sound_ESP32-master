@@ -3,6 +3,10 @@
 // VEHICLE SETTINGS ****************************************************************************************************
 // Select the vehicle preset you want (uncomment the one you want, remove //, never more than one)
 
+#ifdef PB600_BUILD_VEHICLE
+#include "pb600_vehicle_override.h"
+#else
+
 // Master --------
 // #include "vehicles/00_Master.h" // This master preset file contains all available sound files, which are not used in existing vehicle presets
 
@@ -83,7 +87,8 @@
 // #include "vehicles/RoughTerrainCrane_Cummins.h" // Mushroom3D Rough Terrain Crane with Cummins 6BTA (sounds better)
 
 // Kassenborger PistenBullyvehicles --------
-#include "vehicles/PistenBully.h" // Kassenborger PistenBully vehicle
+//#include "vehicles/PistenBully.h" // Kassenborger PistenBully vehicle
+#include "vehicles/PistenBully600.h" // Kassenborger PistenBully vehicle
 
 // US motorcycles --------
 // #include "vehicles/HarleyDavidsonFXSB.h" // Harley Davidson FXSB V2 motorcycle
@@ -136,4 +141,5 @@
 // Generic Diesels --------
 // #include "vehicles/generic6zylDiesel.h" // Generic inline 6 Diesel, no turbo, manual transmission (optimised for smaller speakers)
 
+#endif
 
