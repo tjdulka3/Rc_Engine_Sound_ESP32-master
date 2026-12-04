@@ -86,6 +86,202 @@ void sendConfigJson(WiFiClient &client)
   client.print("}}}");
 }
 
+void printLiveLight(WiFiClient &client, const char *name, uint8_t channel, bool available)
+{
+  client.print(',');
+  printConfigJsonString(client, name);
+  client.print(':');
+  if (!liveLightOutputsReady || !available)
+    client.print("null");
+  else
+    client.print(ledcRead(channel) ? "true" : "false");
+}
+
+void printLiveSound(WiFiClient &client, const char *name, bool active, bool &first)
+{
+  if (!active)
+    return;
+  if (!first)
+    client.print(',');
+  printConfigJsonString(client, name);
+  first = false;
+}
+
+void sendLiveValues(WiFiClient &client)
+{
+  client.println("HTTP/1.1 200 OK");
+  client.println("Content-Type: application/json");
+  client.println("Cache-Control: no-store");
+  client.println("Connection: close");
+  client.println();
+  client.printf("{\"failsafe\":%s,\"channels\":[", failSafe ? "true" : "false");
+  for (int i = 1; i <= 4; ++i)
+  {
+    if (i > 1) client.print(',');
+    const uint16_t value = pulseWidthRaw[i];
+    if (value)
+      client.print(value);
+    else
+      client.print("null");
+  }
+  const DashboardValues dashboardValues = calculateDashboardValues();
+#if defined SPI_DASHBOARD
+  client.print("],\"dashboard\":{\"enabled\":true");
+#else
+  client.print("],\"dashboard\":{\"enabled\":false");
+#endif
+  client.printf(",\"rpm\":%u,\"speed\":", dashboardValues.rpm);
+  if (dashboardValues.speedAvailable)
+    client.print(dashboardValues.speed);
+  else
+    client.print("null");
+  client.print(",\"fuel\":");
+  if (dashboardValues.fuelAvailable)
+    client.print(dashboardValues.fuel);
+  else
+    client.print("null");
+#if defined BATTERY_PROTECTION
+  client.print(",\"fuelSource\":\"battery estimate\",\"voltage\":");
+  if (numberOfCells)
+    client.printf("%.2f", batteryVoltage);
+  else
+    client.print("null");
+#else
+  client.print(",\"fuelSource\":\"simulated\",\"voltage\":null");
+#endif
+  client.printf(",\"adblue\":%u,\"gear\":%d,\"leftIndicator\":%s,\"rightIndicator\":%s,"
+                "\"lowBeam\":%s,\"highBeam\":%s,\"fogLight\":%s},\"lights\":{",
+                dashboardValues.adblue, dashboardValues.gear,
+                dashboardValues.leftIndicator ? "true" : "false",
+                dashboardValues.rightIndicator ? "true" : "false",
+                dashboardValues.lowBeam ? "true" : "false",
+                dashboardValues.highBeam ? "true" : "false",
+                dashboardValues.fogLight ? "true" : "false");
+  client.print("\"Headlights\":");
+  if (liveLightOutputsReady)
+    client.print(ledcRead(15) ? "true" : "false");
+  else
+    client.print("null");
+  printLiveLight(client, "Tail / brake lights", 2, true);
+  printLiveLight(client, "Left indicator", 3, true);
+  printLiveLight(client, "Right indicator", 4, true);
+  printLiveLight(client, "Fog lights", 5, true);
+  printLiveLight(client, "Reversing lights", 6, true);
+  printLiveLight(client, "Roof lights", 7, true);
+#if defined SPI_DASHBOARD
+  printLiveLight(client, "Side lights", 8, false);
+  printLiveLight(client, "Beacon 1", 9, false);
+  printLiveLight(client, "Beacon 2", 10, false);
+#else
+  printLiveLight(client, "Side lights", 8, true);
+  printLiveLight(client, "Beacon 1", 9, true);
+  printLiveLight(client, "Beacon 2", 10, true);
+#endif
+#if defined THIRD_BRAKELIGHT && !defined RZ7886_DRIVER_MODE && !defined SERVOS_HYDRAULIC_EXCAVATOR && !defined SERVOS_KABOLITE_K336_EXCAVATOR
+  printLiveLight(client, "Third brake light", 11, true);
+#else
+  printLiveLight(client, "Third brake light", 11, false);
+#endif
+  printLiveLight(client, "Cab light", 12, CABLIGHT_PIN >= 0);
+#if defined NEOPIXEL_ENABLED
+  for (int i = 0; i < NEOPIXEL_COUNT; ++i)
+  {
+    client.printf(",\"NeoPixel %d\":", i + 1);
+    if (!liveLightOutputsReady)
+      client.print("null");
+    else
+      client.print(NEOPIXEL_BRIGHTNESS && (rgbLEDs[i].r || rgbLEDs[i].g || rgbLEDs[i].b) ? "true" : "false");
+  }
+#endif
+  const bool variableActive = variableTimer && timerStarted(variableTimer);
+  const bool fixedActive = fixedTimer && timerStarted(fixedTimer);
+  client.printf("},\"audioReady\":%s,\"masterVolume\":%d,\"sounds\":[",
+                variableActive && fixedActive ? "true" : "false", (int)masterVolume);
+  bool first = true;
+  if (variableActive)
+  {
+    const uint8_t state = engineState;
+    printLiveSound(client, "Engine start", state == STARTING, first);
+    printLiveSound(client, "Engine shutdown", state == STOPPING, first);
+    if (state == RUNNING)
+    {
+#ifdef REV_SOUND
+      const char *runningSound = "Engine idle / rev";
+#else
+      const char *runningSound = "Engine idle";
+#endif
+      const int8_t rpmDirection = liveEngineRpmDirection;
+      if (rpmDirection > 0)
+        runningSound = "Engine acceleration";
+      else if (rpmDirection < 0)
+        runningSound = "Engine deceleration";
+#ifdef JAKE_BRAKE_SOUND
+      const bool jake = engineJakeBraking || blowoffTrigger;
+      printLiveSound(client, "Jake brake", jake, first);
+      printLiveSound(client, runningSound, !jake, first);
+#else
+      printLiveSound(client, runningSound, true, first);
+#endif
+#ifdef RECORDED_ENGINE_TRANSITIONS
+      const uint8_t transition = liveEngineTransition;
+      printLiveSound(client, "Recorded acceleration", transition == 1, first);
+      printLiveSound(client, "Recorded deceleration", transition == 2, first);
+#endif
+      printLiveSound(client, "Turbo", turboVolumePercentage && throttleDependentTurboVolume, first);
+      printLiveSound(client, "Cooling fan", fanVolumePercentage && throttleDependentFanVolume
+#ifdef GEARBOX_WHINING
+                     && !neutralGear
+#endif
+                     , first);
+      printLiveSound(client, "Supercharger", chargerVolumePercentage && throttleDependentChargerVolume, first);
+#if defined EXCAVATOR_MODE || defined DUMP_BED || defined HOOK_LIFT || defined CRANE_MODE
+      printLiveSound(client, "Hydraulic pump", hydraulicPumpVolumePercentage && hydraulicPumpVolume, first);
+#endif
+#ifdef STEAM_LOCOMOTIVE_MODE
+      printLiveSound(client, "Track rattle", trackRattleVolumePercentage && trackRattleVolume, first);
+#endif
+    }
+  }
+  if (fixedActive)
+  {
+    printLiveSound(client, "Horn", hornTrigger || hornLatch, first);
+#ifdef SIREN_STOP
+    printLiveSound(client, "Siren", sirenTrigger, first);
+#else
+    printLiveSound(client, "Siren", sirenTrigger || sirenLatch, first);
+#endif
+    printLiveSound(client, "Sound 1", sound1trigger, first);
+    printLiveSound(client, "Reversing beep", engineRunning && escInReverse, first);
+#ifndef NO_INDICATOR_SOUND
+    printLiveSound(client, "Indicator", indicatorSoundOn, first);
+#endif
+    printLiveSound(client, "Wastegate", wastegateTrigger, first);
+    printLiveSound(client, "Air brake", airBrakeTrigger, first);
+    printLiveSound(client, "Parking brake", parkingBrakeTrigger, first);
+    printLiveSound(client, "Shifting", shiftingTrigger && engineRunning && !automatic && !doubleClutch, first);
+    printLiveSound(client, "Diesel knock (periodic)", engineRunning && dieselKnockVolumePercentage && throttleDependentKnockVolume, first);
+#if !defined EXCAVATOR_MODE && defined COUPLING_SOUND
+    printLiveSound(client, "Coupling", couplingTrigger, first);
+    printLiveSound(client, "Uncoupling", uncouplingTrigger, first);
+#endif
+#if defined EXCAVATOR_MODE || defined LOADER_MODE || defined CRANE_MODE || defined DUMP_BED || defined HOOK_LIFT
+    printLiveSound(client, "Hydraulic flow", engineRunning && hydraulicFlowVolumePercentage && hydraulicFlowVolume, first);
+    printLiveSound(client, "Track rattle", tracksAreRotating && trackRattleVolumePercentage && trackRattleVolume, first);
+#ifdef TRACK_RATTLE_2
+    printLiveSound(client, "Track rattle 2", trackRattle2Trigger, first);
+#endif
+    printLiveSound(client, "Bucket rattle", bucketRattleTrigger, first);
+#endif
+#ifdef TIRE_SQUEAL
+    printLiveSound(client, "Tire squeal", tireSquealVolumePercentage && tireSquealVolume, first);
+#endif
+#ifdef BATTERY_PROTECTION
+    printLiveSound(client, "Battery warning", outOfFuelMessageTrigger, first);
+#endif
+  }
+  client.print("]}");
+}
+
 bool applyConfigValues(const String &data)
 {
   const size_t maxSounds = 66;
@@ -287,7 +483,7 @@ void webInterface()
     { // If a new client connects,
       currentTime = millis();
       previousTime = currentTime;
-      Serial.println("New Client."); // print a message out in the serial port
+      bool liveRequest = false;
       String currentLine = "";       // make a String to hold incoming data from the client
       while (client.connected() && currentTime - previousTime <= timeoutTime)
       { // loop while the client's connected
@@ -295,7 +491,6 @@ void webInterface()
         if (client.available())
         {                         // if there's bytes to read from the client,
           char c = client.read(); // read a byte, then
-          Serial.write(c);        // print it out the serial monitor
           header += c;
           if (c == '\n')
           { // if the byte is a newline character
@@ -303,6 +498,12 @@ void webInterface()
             // that's the end of the client HTTP request, so send a response:
             if (currentLine.length() == 0)
             {
+              liveRequest = header.startsWith("GET /live.json ");
+              if (!liveRequest)
+              {
+                Serial.println("New Client.");
+                Serial.print(header);
+              }
               // Check for save request
               if (header.startsWith("POST /firmware HTTP/"))
               {
@@ -311,6 +512,10 @@ void webInterface()
               else if (header.startsWith("GET /config.json "))
               {
                 sendConfigJson(client);
+              }
+              else if (liveRequest)
+              {
+                sendLiveValues(client);
               }
               else if (header.startsWith("POST /config/apply?"))
               {
@@ -420,6 +625,97 @@ void webInterface()
               client.printf("<p>Selected vehicle: %s</p>\n", VEHICLE_NAME);
               client.printf("<p>Software version: %s\n", codeVersion);
               client.printf("<p style=\"color:red;\"><b>Don't change settings while driving!</b></p>");
+
+              client.println("<hr>");
+              client.println("<button type=\"button\" class=\"collapsible\">Live values</button>");
+              client.println("<div class=\"content\" id=\"liveValues\" style=\"display:none\">");
+              client.println("<p id=\"liveStatus\" role=\"status\">Open this section to start monitoring.</p>");
+              client.println("<p>Inputs are logical channels after remote mapping, before calibration (microseconds). Last readings may be stale if the receiver loses signal.</p>");
+              client.println("<p id=\"liveFailsafe\"></p><div id=\"liveChannels\"></div>");
+              client.println("<h2>Dashboard preview</h2><p>Calculated gauge targets, not physical measurements. Needles and the startup animation may differ temporarily. Display connection is not detected.</p>");
+              client.println("<div id=\"liveDashboard\"></div>");
+              client.println("<h2>Light outputs</h2><p>On/off reflects the commanded output, not whether an LED is connected. Flashing lights may be missed between updates.</p>");
+              client.println("<div id=\"liveLights\"></div>");
+              client.println("<h2>Active sound sources</h2><p>Multiple sources may play together. Sources can be muted; short effects may be missed between updates.</p>");
+              client.println("<p id=\"liveSounds\">Waiting for data.</p>");
+              client.println("</div>");
+              client.println(R"LIVE(<script>
+              (function() {
+                const panel = document.getElementById('liveValues');
+                const status = document.getElementById('liveStatus');
+                const channels = document.getElementById('liveChannels');
+                const dashboard = document.getElementById('liveDashboard');
+                const lights = document.getElementById('liveLights');
+                const failsafe = document.getElementById('liveFailsafe');
+                const sounds = document.getElementById('liveSounds');
+                function clearValues() {
+                  channels.textContent = ''; dashboard.textContent = ''; lights.textContent = '';
+                  failsafe.textContent = ''; sounds.textContent = 'Unavailable';
+                }
+                function rows(container, values) {
+                  container.textContent = '';
+                  const table = document.createElement('table');
+                  table.style.cssText = 'width:100%;text-align:left';
+                  values.forEach(function(value) {
+                    const row = table.insertRow();
+                    row.insertCell().textContent = value[0];
+                    row.insertCell().textContent = value[1];
+                  });
+                  container.appendChild(table);
+                }
+                async function poll() {
+                  const upload = document.getElementById('firmwareUpload');
+                  if (panel.style.display !== 'block' || document.hidden || (upload && upload.disabled)) {
+                    clearValues();
+                    status.textContent = 'Monitoring paused.';
+                    setTimeout(poll, 1000);
+                    return;
+                  }
+                  const controller = new AbortController();
+                  const timeout = setTimeout(function() { controller.abort(); }, 3000);
+                  try {
+                    const response = await fetch('/live.json', {cache:'no-store', signal:controller.signal});
+                    if (!response.ok) throw new Error('HTTP ' + response.status);
+                    const data = await response.json();
+                    rows(channels, data.channels.map(function(value, index) {
+                      return ['CH ' + (index + 1), value === null ? 'Unavailable' : value + ' µs'];
+                    }));
+                    const d = data.dashboard;
+                    const onOff = function(value) { return value ? 'On' : 'Off'; };
+                    const gauge = function(value, suffix) { return value === null ? 'Unavailable' : value + suffix; };
+                    rows(dashboard, [
+                      ['Display support', d.enabled ? 'Enabled in firmware' : 'Disabled in firmware (preview)'],
+                      ['RPM gauge', gauge(d.rpm, ' / 500')],
+                      ['Speed gauge', gauge(d.speed, ' (simulated scale)')],
+                      ['Gear', d.gear === -1 ? 'R' : (d.gear === 0 ? 'N' : (d.gear < 10 ? d.gear : 'Blank'))],
+                      ['Fuel gauge (' + d.fuelSource + ')', gauge(d.fuel, '%')],
+                      ['AdBlue gauge (simulated)', gauge(d.adblue, '%')],
+                      ['Battery voltage', gauge(d.voltage, ' V')],
+                      ['Left indicator', onOff(d.leftIndicator)],
+                      ['Right indicator', onOff(d.rightIndicator)],
+                      ['Low beam', onOff(d.lowBeam)],
+                      ['High beam', onOff(d.highBeam)],
+                      ['Fog light', onOff(d.fogLight)]
+                    ]);
+                    rows(lights, Object.entries(data.lights).map(function(entry) {
+                      return [entry[0], entry[1] === null ? 'Unavailable' : (entry[1] ? 'On' : 'Off')];
+                    }));
+                    failsafe.textContent = data.failsafe ? 'Failsafe reported' : 'No failsafe reported';
+                    sounds.textContent = (data.audioReady ? '' : 'Audio not fully running. ') +
+                      (data.sounds.length ? data.sounds.join(', ') : 'None') +
+                      ' (master volume: ' + data.masterVolume + '%)';
+                    status.textContent = 'Live; refreshed approximately once per second.';
+                  } catch (error) {
+                    clearValues();
+                    status.textContent = 'Live values unavailable: ' + error.message;
+                  } finally {
+                    clearTimeout(timeout);
+                    setTimeout(poll, 1000);
+                  }
+                }
+                poll();
+              })();
+              </script>)LIVE");
 
 #if defined BATTERY_PROTECTION
               client.println("<hr>"); // Horizontal line ===================================================================================================================================================
@@ -1887,7 +2183,7 @@ void webInterface()
 
               //-----------------------------------------------------------------------------------------------------------------------
 
-              client.println("<br>More informations on my <a href=\"https://thediyguy999.github.io/TheDIYGuy999_ESP32_Web_Flasher/index.html\" target=\"_blank\">Website</a><br>");
+              //client.println("<br>More informations on my <a href=\"https://thediyguy999.github.io/TheDIYGuy999_ESP32_Web_Flasher/index.html\" target=\"_blank\">Website</a><br>");
 
               //-----------------------------------------------------------------------------------------------------------------------
               // Script for collapsible sections
@@ -1923,7 +2219,8 @@ void webInterface()
       header = "";
       // Disconnect client
       client.stop();
-      Serial.println("Client disconnected.");
+      if (!liveRequest)
+        Serial.println("Client disconnected.");
 
 #if defined DEBUG
       Serial.print("DEBUG stuff: ");

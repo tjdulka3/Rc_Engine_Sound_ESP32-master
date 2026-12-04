@@ -50,6 +50,32 @@ Use a strong Wi-Fi password and a trusted network. Image validation detects inva
 images, but does not authenticate firmware. Automatic rollback after a faulty boot
 is not enabled; keep USB available for recovery.
 
+## Live values
+
+Open **Live values** on the controller's settings page to monitor logical CH1-CH4
+inputs, light outputs and active sound sources. Inputs are in microseconds after
+the remote profile's channel mapping but before calibration; a lost receiver signal
+may leave stale readings, and the displayed failsafe status depends on the selected
+receiver protocol. Light states reflect commanded PWM or NeoPixel values, not
+physical LED connections. Sound sources can overlap or be muted, and brief sounds
+or flashes can occur between updates. Engine acceleration and deceleration labels
+reflect changes in simulated RPM; at a steady RPM the normal idle/rev label returns.
+The dashboard preview shows the same calculated gauge targets and indicators as
+the optional SPI display, even when display support is disabled. RPM and speed are
+simulated, fuel is simulated unless battery protection is enabled, and AdBlue is
+simulated. The physical display's startup sweep, needle smoothing and gear-shift
+speed hold can temporarily differ from these targets; connection is not detected.
+The display is diagnostic only; do not rely
+on it as a safety interlock or operate the controls while driving.
+
+With individual PWM inputs, CH1-CH4 use GPIO 13, 12, 14 and 27 respectively.
+Wire receiver channels to the controller's desired logical inputs; unlike bus
+protocols, PWM inputs are not remapped by the remote profile. Missing valid PWM
+pulses are shown as unavailable after approximately 200 ms, and missing CH3 pulses
+trigger the existing software failsafe. Processing or buffered data can delay
+detection. Configure the receiver's own failsafe as well; neither mechanism
+replaces a physical safety interlock. Test with motors disconnected.
+
 Video series: https://www.youtube.com/playlist?list=PLGO5EJJClJBCjIvu8frS7LrEU3H2Yz_so
 
 ************************************************************************

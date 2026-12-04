@@ -17,7 +17,7 @@
    Arduino IDE is supported as well, but I recommend to use VS Code, because libraries and boards are managed automatically.
 */
 
-char codeVersion[] = "10.1.01"; // Software revision.
+char codeVersion[] = "10.2.01"; // Software revision.
 
 //
 // =======================================================================================================
@@ -448,6 +448,7 @@ int16_t currentThrottleFaded = 0;     // faded throttle for volume calculations 
 const int16_t maxRpm = 500;       // always 500
 const int16_t minRpm = 0;         // always 0
 volatile int32_t currentRpm = 0;  // 0 - 500 (signed required!)
+volatile int8_t liveEngineRpmDirection = 0; // -1 falling, 0 steady, 1 rising
 int32_t targetHydraulicRpm[17];   // The hydraulic RPM target for loader mode & crane mode
 volatile uint8_t engineState = 0; // Engine state
 enum EngineState                  // Engine state enum
@@ -502,6 +503,10 @@ boolean L = false;                              // Left indicator
 boolean R = false;                              // Right indicator
 boolean fogLightOn = false;                     // Fog light is on
 boolean cannonFlash = false;                    // Flashing cannon fire
+bool liveLightOutputsReady = false;
+#ifdef RECORDED_ENGINE_TRANSITIONS
+volatile uint8_t liveEngineTransition = 0;
+#endif
 
 // Trailer
 bool legsUp;
@@ -761,6 +766,7 @@ void IRAM_ATTR variablePlaybackTimer()
       transitionTicks = transitionPhase = transitionSample = shutdownSample = 0;
       lastTransitionRpm = currentRpm;
       direction = transition = stablePeriods = 0;
+      liveEngineTransition = 0;
       curEngineSample = curRevSample = 0;
 #endif
     }
@@ -875,6 +881,7 @@ void IRAM_ATTR variablePlaybackTimer()
       if (engineOn && newDirection != 0 && newDirection != direction)
       {
         transition = newDirection;
+        liveEngineTransition = transition;
         transitionSample = transitionPhase = 0;
       }
       direction = newDirection;
@@ -898,7 +905,10 @@ void IRAM_ATTR variablePlaybackTimer()
         transitionSample++;
       }
       if (transitionSample >= count)
+      {
         transition = 0;
+        liveEngineTransition = 0;
+      }
     }
 #endif
 
@@ -2137,6 +2147,7 @@ void setup()
 
   // Neopixel setup
   setupNeopixel();
+  liveLightOutputsReady = true;
 
   // Communication setup --------------------------------------------
   indicatorL.on();
@@ -2172,6 +2183,7 @@ void setup()
 #define PWM_COMMUNICATION
 #undef NEOPIXEL_ENABLED // not usable
 #undef NEOPIXEL_ON_CH4  // not usable, pin is required as an input
+  failSafe = true;
   if (MAX_RPM_PERCENTAGE > maxPwmRpmPercentage)
     MAX_RPM_PERCENTAGE = maxPwmRpmPercentage; // Limit RPM range
   for (uint8_t i = 0; i < PWM_CHANNELS_NUM; i++)
@@ -2378,9 +2390,13 @@ void readPwmSignals()
 {
 
   static uint32_t lastFrameTime = millis();
+  static uint32_t lastValidPulse[PWM_CHANNELS_NUM] = {0};
+  static bool pulseReceived[PWM_CHANNELS_NUM] = {false};
+  const uint32_t pwmSignalTimeout = 200;
 
   if (millis() - lastFrameTime > 20)
   { // Only do it every 20ms
+    const uint32_t now = millis();
     // measure RC signal pulsewidth using the RMT driver ring buffer
 
     // NOTE: There is no channel mapping in this mode! Just plug in the wires in the order as defined in "2_adjustmentsRemote.h"
@@ -2410,17 +2426,25 @@ void readPwmSignals()
               width = items[idx].duration1;
             }
           }
-          if (width > 0)
+          if (width > 500 && width < 2500)
           {
             pwmBuf[i + 1] = width;
+            lastValidPulse[i] = now;
+            pulseReceived[i] = true;
           }
           vRingbufferReturnItem(pwmRingbuf[i], (void *)items);
         }
       }
 
-      if (pwmBuf[i + 1] > 500 && pwmBuf[i + 1] < 2500)
+      if (pulseReceived[i] && now - lastValidPulse[i] < pwmSignalTimeout)
       {
         pulseWidthRaw[i + 1] = pwmBuf[i + 1]; // Only take valid signals!
+      }
+      else
+      {
+        pulseReceived[i] = false;
+        pwmBuf[i + 1] = 0;
+        pulseWidthRaw[i + 1] = 0;
       }
     }
 
@@ -3670,6 +3694,7 @@ void eepromDebugRead()
 // =======================================================================================================
 //
 
+#include "src/dashboardValues.h"
 #include "src/webInterface.h" // Configuration website
 
 //
@@ -4108,6 +4133,7 @@ void engineMassSimulation()
 
     // if ( xSemaphoreTake( xRpmSemaphore, portMAX_DELAY ) )
     //{
+    liveEngineRpmDirection = (_currentRpm > currentRpm) - (_currentRpm < currentRpm);
     currentRpm = _currentRpm;
     // xSemaphoreGive( xRpmSemaphore ); // Now free or "Give" the semaphore for others.
     // }
@@ -5895,9 +5921,6 @@ bool engineStartAnimation()
 void updateDashboard()
 {
   static uint16_t lastFrameTime = millis();
-  static uint16_t rpm = 0;
-  static uint16_t fuel = 0;
-  static uint16_t adblue = 0;
   static bool startAnimationFinished = false;
 
   static uint16_t rpmNeedle = 0;
@@ -5919,49 +5942,11 @@ void updateDashboard()
       startAnimationFinished = false;
     }
 
-    // Calculations
-    // RPM, fuel, adblue
-    if (engineState == STARTING || engineState == RUNNING)
-    {
-      rpm = currentRpm * 450 / 500 + 50; // Idle rpm offset!
+    const DashboardValues values = calculateDashboardValues();
 
-#if defined BATTERY_PROTECTION
-      fuel = map_Generic<float, float, float, int16_t, int16_t>((batteryVoltage / numberOfCells), CUTOFF_VOLTAGE, FULLY_CHARGED_VOLTAGE, 0, 100);
-      if (fuel > 100)
-        fuel = 100;
-      if (fuel < 0)
-        fuel = 0;
-      if ((batteryVoltage / numberOfCells) < CUTOFF_VOLTAGE)
-        fuel = 0;
-#else
-      fuel = 90;
-#endif
-      adblue = 80;
-    }
-    else
-    {
-      rpm = currentRpm;
-      fuel = 0;
-      adblue = 0;
-    }
-
-    // Speed
-    uint16_t speed;
-
-#if defined VIRTUAL_3_SPEED or defined VIRTUAL_16_SPEED_SEQUENTIAL or defined STEAM_LOCOMOTIVE_MODE
-    speed = currentSpeed; // for all transmissions
-#else
-    if (!automatic)
-      speed = currentSpeed * 100 / manualGearRatios[selectedGear - 1]; // Manual transmission
-    else
-      speed = currentSpeed; // Automatic transmission
-#endif
-
-    speed = map(speed, 0, RPM_MAX, 0, MAX_REAL_SPEED);
-
-    if (!gearUpShiftingInProgress && !gearDownShiftingInProgress)
+    if (values.speedAvailable && !gearUpShiftingInProgress && !gearDownShiftingInProgress)
     { // avoid jumps between gear switches
-      dashboard.setSpeed(speed);
+      dashboard.setSpeed(values.speed);
     }
 
     // Central display
@@ -5969,58 +5954,36 @@ void updateDashboard()
     dashboard.setVolt(batteryVoltage, CUTOFF_VOLTAGE * numberOfCells);
 #endif
 
-    if (neutralGear)
-    {
-      dashboard.setGear(0);
-    }
-    else if (escInReverse)
-    {
-      dashboard.setGear(-1);
-    }
-    else
-    {
-      if (!automatic)
-        dashboard.setGear(selectedGear); // Manual transmission
-      else
-        dashboard.setGear(selectedAutomaticGear); // Automatic transmission
-    }
+    dashboard.setGear(values.gear);
 
     // Indicator lamps
-    if (hazardsWhile5thWheelUnlocked)
-    {
-      dashboard.setLeftIndicator(indicatorSoundOn && (indicatorLon || hazard || unlock5thWheel || batteryProtection));
-      dashboard.setRightIndicator(indicatorSoundOn && (indicatorRon || hazard || unlock5thWheel || batteryProtection));
-    }
-    else
-    {
-      dashboard.setLeftIndicator(indicatorSoundOn && (indicatorLon || hazard || batteryProtection));
-      dashboard.setRightIndicator(indicatorSoundOn && (indicatorRon || hazard || batteryProtection));
-    }
-    dashboard.setLowBeamIndicator(lightsOn);
-    dashboard.setHighBeamIndicator(headLightsHighBeamOn || headLightsFlasherOn);
-    dashboard.setFogLightIndicator(fogLightOn);
+    dashboard.setLeftIndicator(values.leftIndicator);
+    dashboard.setRightIndicator(values.rightIndicator);
+    dashboard.setLowBeamIndicator(values.lowBeam);
+    dashboard.setHighBeamIndicator(values.highBeam);
+    dashboard.setFogLightIndicator(values.fogLight);
 
     // Needles
     if (engineState == RUNNING)
     {
-      rpmNeedle = rpm; // No delay, if running!
+      rpmNeedle = values.rpm; // No delay, if running!
     }
     else
     {
-      if (rpm > rpmNeedle)
+      if (values.rpm > rpmNeedle)
         rpmNeedle++;
-      if (rpm < rpmNeedle)
+      if (values.rpm < rpmNeedle)
         rpmNeedle--;
     }
 
-    if (fuel > fuelNeedle)
+    if (values.fuelAvailable && values.fuel > fuelNeedle)
       fuelNeedle++;
-    if (fuel < fuelNeedle)
+    if (values.fuelAvailable && values.fuel < fuelNeedle)
       fuelNeedle--;
 
-    if (adblue > adblueNeedle)
+    if (values.adblue > adblueNeedle)
       adblueNeedle++;
-    if (adblue < adblueNeedle)
+    if (values.adblue < adblueNeedle)
       adblueNeedle--;
 
     dashboard.setRPM(rpmNeedle);

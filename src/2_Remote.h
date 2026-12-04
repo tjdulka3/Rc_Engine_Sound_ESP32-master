@@ -1,10 +1,11 @@
 #include <Arduino.h>
 
 // Select (remove //) the remote configuration profile you have:
+#define PB600_XBOX               // <------- PistenBully 600 with 4x3d Xbox receiver (PWM)
 // #define FLYSKY_FS_I6X            // <------- Flysky FS-i6x
 // #define FLYSKY_FS_I6S            // <------- Flysky FS-i6s
 // #define FLYSKY_FS_I6S_HORN_CH9   // <------- Flysky FS-i6s with horn on CH9
- #define FLYSKY_FS_I6S_LOADER     // <------- Flysky FS-i6s for BURNIE222 Volvo L120H loader (use IBUS communication setting)
+// #define FLYSKY_FS_I6S_LOADER     // <------- Flysky FS-i6s for BURNIE222 Volvo L120H loader (use IBUS communication setting)
 // #define FLYSKY_FS_I6S_DOZER     // <------- Flysky FS-i6s for dozer (use IBUS communication setting)
 // #define WB_EXCAVATOR  // <------- WB excavator (use SBUS communication setting)
 // #define FLYSKY_FS_I6S_EXCAVATOR  // <------- Flysky FS-i6s for KABOLITE K336 hydraulic excavator (use IBUS communication setting)
@@ -31,7 +32,7 @@
 // PWM mode active, if SBUS, IBUS, SUMD and PPM are disabled (// in front of #define)
 
 // SBUS communication (RX header, 16 channels. This is my preferred communication protocol)--------
- #define SBUS_COMMUNICATION // control signals are coming in via the SBUS interface (comment it out for classic PWM RC signals)
+// #define SBUS_COMMUNICATION // control signals are coming in via the SBUS interface (comment it out for classic PWM RC signals)
 // NOTE: "boolean sbusInverted = true, so you don't have to change it
 uint32_t sbusBaud = 102000;         // Standard is 100000. Try to lower it, if your channels are coming in unstable. Working range is about 96000 - 104000.
 #define EMBEDDED_SBUS               // Embedded SBUS code is used instead of SBUS library, if defined (recommended, don't change it)
@@ -48,8 +49,8 @@ uint16_t sbusFailsafeTimeout = 102; // Failsafe is triggered after this timeout 
 
 // CHANNEL LINEARITY SETTINGS  ****************************************************************************************************************
 // Note: avoid these options for excavators!
- #define EXPONENTIAL_THROTTLE // Exponential throttle curve. Ideal for enhanced slow speed control in crawlers
- #define EXPONENTIAL_STEERING // Exponential steering curve. More steering accuracy around center position
+// #define EXPONENTIAL_THROTTLE // Exponential throttle curve. Ideal for enhanced slow speed control in crawlers
+// #define EXPONENTIAL_STEERING // Exponential steering curve. More steering accuracy around center position
 
 // CHANNEL AVERAGING (EXPERIMENTAL!) **********************************************************************************************************
 // #define CHANNEL_AVERAGING // This is recommended, if you have issues with unstable channels
@@ -90,6 +91,46 @@ uint16_t sbusFailsafeTimeout = 102; // Failsafe is triggered after this timeout 
 //
 // (3) Now switch to "Sport" and set the "Rate" of "Ch2" from 100 to 75.
 // Do the exact same thing for "Ch4", but don't change "Ch1" (this one should still be 100 in both modes)!
+
+
+// PistenBully 600 / 4x3d Xbox receiver profile (PWM) ----------------------------------------------------------------------------------------
+// Wiring (PWM mode has no channel mapping, the sound controller channel is defined by the input pin):
+//   Sound controller CH3 THROTTLE = GPIO14  <- receiver "Sound Gas" (RT forward / LT reverse, neutral 1500us)
+//   Sound controller CH4 HORN     = GPIO27  <- receiver "Sound Funktion" (LB + right stick): up = horn, down (hold 1s) = engine on / off
+//   All other inputs stay unconnected (they are held at neutral by the PB600_CONTROLS patch in src.ino)
+#ifdef PB600_XBOX
+#define PB600_CONTROLS // engine on / off on HORN channel low position, unused PWM inputs at neutral (see src.ino)
+
+#define STEERING 1           // CH1 (unused)
+#define GEARBOX NONE            // CH2 (unused)
+#define THROTTLE 2           // CH3 sound throttle
+#define HORN 18               // CH4 horn (up) & engine on / off (down, hold)
+#define FUNCTION_R NONE         // CH5 (unused)
+#define FUNCTION_L NONE         // CH6 (unused)
+#define POT2 NONE
+#define MODE1 NONE
+#define MODE2 NONE
+#define MOMENTARY1 NONE
+#define HAZARDS NONE
+#define INDICATOR_LEFT NONE
+#define INDICATOR_RIGHT NONE
+#define CH_14 NONE
+#define CH_15 NONE
+#define CH_16 NONE
+
+boolean channelReversed[17] = {false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false};
+// Auto zero only on the spring centered throttle
+boolean channelAutoZero[17] = {false, false, false, true, false, false, false, false, false, false, false, false, false, false, false, false, false};
+
+const uint16_t pulseNeutral = 30;
+const uint16_t pulseSpan = 480;
+
+#define AUTO_LIGHTS
+#define AUTO_ENGINE_ON_OFF
+#define AUTO_INDICATORS
+
+boolean sbusInverted = true;
+#endif
 
 // Flysky FS-i6X remote configuration profile ---------------------------------------------------------------------------------------------------
 #ifdef FLYSKY_FS_I6X
