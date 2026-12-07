@@ -17,7 +17,7 @@
    Arduino IDE is supported as well, but I recommend to use VS Code, because libraries and boards are managed automatically.
 */
 
-char codeVersion[] = "10.2.23"; // Software revision.
+char codeVersion[] = "10.3.01"; // Software revision.
 
 //
 // =======================================================================================================
