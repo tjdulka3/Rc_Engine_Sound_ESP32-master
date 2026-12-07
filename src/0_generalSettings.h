@@ -23,6 +23,11 @@
 
 // EEPROM settings ---------------------------------------------------------------------------------------------------------------------------------
 uint8_t eeprom_id = 7; // change this id (between 1 and 255, compare with serial monitor), if you want to restore EEPROM defaults (executed if different) <<------------- NOTE!
+const uint16_t defaultIdleShutdownSeconds = 20;
+const uint16_t defaultLightShutdownSeconds = 30;
+const uint16_t maxIdleTimeoutSeconds = 3600;
+volatile uint16_t idleShutdownSeconds = defaultIdleShutdownSeconds;
+volatile uint16_t lightShutdownSeconds = defaultLightShutdownSeconds;
 //#define ERASE_EEPROM_ON_BOOT // EEPROM is completely overwritten, if defined! Never define it, vehicle will not work!
 // only define it in order to clean up junk from old projects in your EEPROM
 

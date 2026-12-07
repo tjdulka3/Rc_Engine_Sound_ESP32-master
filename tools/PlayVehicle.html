@@ -28,7 +28,7 @@
     <p id="status" role="status">Select a vehicle preset and the sounds folder.</p>
     <div id="details"></div>
   </fieldset>
-  <p>Sequence: startup, idle for 5 seconds, accelerate for 10 seconds, hold full throttle for 5 seconds, decelerate for 10 seconds, idle for 5 seconds, reverse with beeping for 5 seconds, return to idle, honk, then shut down. The return to idle takes at least 2 seconds. This is an approximation of the firmware, not an ESP32 emulator.</p>
+  <p>Sequence: startup, idle for 5 seconds, accelerate, hold full throttle for 5 seconds, decelerate, idle for 5 seconds, reverse with beeping for 5 seconds, return to idle, honk, then shut down. Ramp times follow the PistenBully 600 preset when available; other presets use a 10-second forward ramp. This is an approximation of the firmware, not an ESP32 emulator.</p>
 
 <script>
 "use strict";
@@ -178,6 +178,15 @@ async function loadVehicle() {
     }
     const settings = Object.fromEntries(names.map(name => [name, setting(preset, name)]));
     if (sounds.rev) settings.idleVolumeProportionPercentage = setting(preset, "idleVolumeProportionPercentage", 100);
+    if (preset.defines.has("PB600_RPM_RAMP_INTERVAL_MS") && preset.defines.has("SINGLE_SPEED_TRANSMISSION")) {
+      const interval = /#\s*define\s+PB600_RPM_RAMP_INTERVAL_MS\s+(\d+)\b/.exec(preset.text);
+      if (!interval) throw new Error("Missing or unsupported PB600 RPM ramp interval.");
+      const acc = setting(preset, "acc");
+      const dec = setting(preset, "dec");
+      if (acc <= 0 || dec <= 0) throw new Error("Invalid PB600 RPM acceleration or deceleration step.");
+      settings.accelSeconds = Math.ceil(500 / acc) * (Number(interval[1]) + 1) / 1000;
+      settings.decelSeconds = Math.ceil(500 / dec) * (Number(interval[1]) + 1) / 1000;
+    }
     if (settings.MAX_RPM_PERCENTAGE <= 0 || settings.dieselKnockInterval <= 0 ||
         (sounds.rev && settings.idleEndPoint <= settings.revSwitchPoint)) {
       throw new Error("Invalid RPM, knock interval, or idle/rev transition settings in the preset.");
@@ -238,12 +247,16 @@ function playSequence() {
     const begin = ctx.currentTime + 0.1;
     const idleBegin = begin + buffers.start.duration;
     const accelBegin = idleBegin + 5;
-    const fullThrottle = accelBegin + 10;
+    const accelDuration = s.accelSeconds || 10;
+    const decelDuration = s.decelSeconds || 10;
+    const fullThrottle = accelBegin + accelDuration;
     const decelBegin = fullThrottle + 5;
-    const idleAgain = decelBegin + 10;
+    const idleAgain = decelBegin + decelDuration;
     const reverseBegin = idleAgain + 5;
     const reverseEnd = reverseBegin + 5;
-    const hornBegin = reverseEnd + (buffers.decel ? Math.max(2, buffers.decel.duration) : 2);
+    const transitionDelay = 0.1;
+    const returnDuration = s.decelSeconds ? Math.max(2, s.decelSeconds) : 2;
+    const hornBegin = reverseEnd + (buffers.decel ? transitionDelay + Math.max(returnDuration, buffers.decel.duration) : returnDuration);
     const shutdown = hornBegin + (buffers.horn ? buffers.horn.duration : 0);
     const shutdownEnd = shutdown + (buffers.shutdown ? buffers.shutdown.duration : 2);
     let end = shutdownEnd;
@@ -283,8 +296,9 @@ function playSequence() {
       horn.gain.value = 0.8 * s.hornVolumePercentage / 100;
     }
     if (sounds.accel) {
-      function transition(role, when, maxDuration) {
-        const duration = Math.min(buffers[role].duration, maxDuration);
+      function transition(role, changeTime, nextChange) {
+        const when = changeTime + transitionDelay;
+        const duration = Math.min(buffers[role].duration, nextChange - when);
         const fade = Math.min(0.02, duration / 2);
         const track = source(role, when, false);
         const volume = 0.8 * s[role + "VolumePercentage"] / 100;
@@ -298,27 +312,27 @@ function playSequence() {
         engineMix.gain.setValueAtTime(0, when + duration - fade);
         engineMix.gain.linearRampToValueAtTime(1, when + duration);
       }
-      transition("accel", accelBegin, 5);
-      transition("decel", decelBegin, 5);
-      transition("accel", reverseBegin, 5);
-      transition("decel", reverseEnd, hornBegin - reverseEnd);
+      transition("accel", accelBegin, decelBegin + transitionDelay);
+      transition("decel", decelBegin, reverseBegin + transitionDelay);
+      transition("accel", reverseBegin, reverseEnd + transitionDelay);
+      transition("decel", reverseEnd, hornBegin);
     }
     const rpmRatio = s.MAX_RPM_PERCENTAGE / 100;
     const idleProportion = (s.idleVolumeProportionPercentage || 0) / 100;
     function engineProfile(time) {
       if (time < accelBegin) return {rpm: 0, throttle: 0};
       if (time < fullThrottle) {
-        const rpm = (time - accelBegin) / 5;
-        return {rpm, throttle: rpm};
+        const rpm = (time - accelBegin) / (fullThrottle - accelBegin);
+        return {rpm, throttle: s.accelSeconds ? 1 : rpm};
       }
       if (time < decelBegin) return {rpm: 1, throttle: 1};
-      if (time < idleAgain) return {rpm: (idleAgain - time) / 5, throttle: 0};
+      if (time < idleAgain) return {rpm: (idleAgain - time) / (idleAgain - decelBegin), throttle: 0};
       if (time < reverseBegin) return {rpm: 0, throttle: 0};
       if (time < reverseEnd) {
-        const rpm = (time - reverseBegin) / 5;
-        return {rpm, throttle: rpm};
+        const rpm = clamp((time - reverseBegin) / (s.accelSeconds || 5), 0, 1);
+        return {rpm, throttle: s.accelSeconds ? 1 : rpm};
       }
-      if (time < hornBegin) return {rpm: (hornBegin - time) / (hornBegin - reverseEnd), throttle: 0};
+      if (time < hornBegin) return {rpm: clamp(1 - (time - reverseEnd) / (s.decelSeconds || (hornBegin - reverseEnd)), 0, 1), throttle: 0};
       return {rpm: 0, throttle: 0};
     }
     function updateAt(time, rpm, throttle) {

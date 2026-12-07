@@ -16,8 +16,14 @@ head_diameter = 4;
 pin_clearance = 3.2;
 pin_recess_depth = 1.25;
 
-slot_length = 20;
-slot_height = 5;
+end_slot_width = 20;
+end_slot_height = 5;
+
+vent_count = 12;
+vent_width = 1;
+vent_height = 8;
+vent_spacing = 5;
+vent_center_height = 9;
 
 usb_width = 10;
 usb_height = 4;
@@ -60,9 +66,18 @@ difference() {
             cylinder(h = pin_recess_depth + 0.01, d = pin_clearance);
     }
 
-    for (y = [-width / 2, width / 2])
-        translate([0, y, usb_center_height])
-            cube([slot_length, 2 * wall + 2, slot_height], center = true);
+    for (x = [-length / 2, length / 2])
+        translate([x, 0, (end_slot_height - 0.01) / 2])
+            cube([2 * wall + 2, end_slot_width, end_slot_height + 0.01], center = true);
+
+    for (y = [-width / 2, width / 2], i = [0 : vent_count - 1])
+        translate([(i - (vent_count - 1) / 2) * vent_spacing, y, vent_center_height])
+            rotate([90, 0, 0])
+                linear_extrude(2 * wall + 2, center = true)
+                    hull()
+                        for (z = [-(vent_height - vent_width) / 2, (vent_height - vent_width) / 2])
+                            translate([0, z])
+                                circle(d = vent_width);
 
     translate([length / 2, 0, usb_center_height])
         rotate([0, 90, 0])

@@ -19,8 +19,18 @@
  * Shaker, sidelights and both beacon flashers will not work!
  */
 
-uint8_t dashRotation = 1; // 3 = normal, 1 = upside down
+uint8_t dashRotation = 3; // 3 = normal, 1 = upside down
 
 #define MAX_REAL_SPEED 110
 int manualGearRatios[3] = {305, 165, 100}; // TAMIYA gear ratios: 1st 1:32.49, 2nd 1:17.66, 3rd 1:10.66, value div 100 (used for real shifting transmissions only!)
 #define RPM_MAX 500
+
+#if defined PB600_XBOX && defined PB600_CONFIG
+// Expected readings at the measured full-trigger endpoint, before dashboard calibration.
+#define DASHBOARD_RPM_OBSERVED_FULL 240
+#define DASHBOARD_SPEED_OBSERVED_FULL 45
+// Desired full-trigger positions as percentages of the gauge scales.
+#define DASHBOARD_RPM_FULL_PERCENT 80
+#define DASHBOARD_SPEED_FULL_PERCENT 60
+#define DASHBOARD_RPM_LIMIT_PERCENT 80
+#endif

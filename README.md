@@ -10,6 +10,14 @@ and on bitlunis Halloween example: https://github.com/bitluni/MotionPumpkin
 Wiring and software installation instructions see further down.
 Arduino IDE or Visual Studio Code (with Platform IO extension) are supported.
 
+## Build version
+
+Each PlatformIO firmware build, including the VS Code toolbar build, increments
+the patch number in `src/src.ino` before compiling. Major and minor versions are
+edited manually. Save any open edits to that file before building. The patch also
+advances if a build fails; clean and IDE metadata operations do not increment it.
+Arduino IDE builds do not run this PlatformIO hook.
+
 ## Firmware updates over Wi-Fi
 
 The controller's settings page can install an application firmware `.bin` over Wi-Fi.
@@ -52,6 +60,15 @@ is not enabled; keep USB available for recovery.
 
 ## Live values
 
+Under **Light settings**, the engine and light idle shutdown timeouts default to
+20 and 30 seconds respectively; each accepts whole seconds from 1 to 3600.
+They apply when the corresponding automatic engine or light mode is enabled.
+Automatic headlights, taillights, fog lights and roof lights remain on until
+the light timeout even if the engine shuts down first.
+Apply the timeouts, then use **Save settings & restart** to retain them. Existing
+EEPROM settings are preserved on upgrade; older configuration backups retain
+the current timeout values for settings missing from the file.
+
 Open **Live values** on the controller's settings page to monitor logical CH1-CH4
 inputs, light outputs and active sound sources. Inputs are in microseconds after
 the remote profile's channel mapping but before calibration; a lost receiver signal
@@ -67,6 +84,41 @@ simulated. The physical display's startup sweep, needle smoothing and gear-shift
 speed hold can temporarily differ from these targets; connection is not detected.
 The display is diagnostic only; do not rely
 on it as a safety interlock or operate the controls while driving.
+The amber dashboard icon and preview show the commanded roof-light output, not
+whether a light is physically connected. With `SPI_DASHBOARD` enabled, GPIO 18,
+19 and 21 are used by the display, so the normal side-light and beacon outputs
+are unavailable. The roof-light output on GPIO 5 is normally PWM-dimmed and does
+not generate a beacon flash pattern, except for the PistenBully 600 / PB600 Xbox
+profile in automatic-lights mode: there it flashes twice for the roof beacons.
+The beacons follow the automatic lights, and the spotlights can use the fog-light
+output on GPIO 16, which turns on when the automatic lights and engine are running.
+In other configurations, roof-light control depends on the light mode and the
+saved separate-full-beam setting.
+
+With the PistenBully 600 and PB600 Xbox receiver profiles, dashboard calibration
+in `src/9_Dashboard.h` maps the expected full-trigger RPM reading (240) and
+previously measured speed reading (45) to 80% RPM and 60% speed. These are
+simulated display values, not measured engine RPM or vehicle speed. Adjust the
+calibration if the receiver endpoints change. The RPM needle and startup sweep
+are capped at 80% of the gauge.
+The startup sweep is skipped if throttle is applied, so the gauges show live
+values while driving. Dashboard calibration does not alter throttle, ESC output,
+or sound.
+
+The PistenBully 600 preset uses `SINGLE_SPEED_TRANSMISSION` in its vehicle header:
+there are no simulated gear shifts or shifting-servo output. Its dashboard and
+preview show N when stopped or off, FWD while moving or braking forward, and REV
+while moving or braking in reverse. These are simulated states, not a physical
+neutral, parking brake or measured vehicle motion. Its simulated engine RPM and
+sound follow throttle without a virtual-clutch transition. A full-range throttle
+step ramps from idle to maximum RPM in about three seconds and returns to idle
+in about 1.5 seconds, with a maximum engine
+sample rate of 200% of idle. Actual full-trigger sound depends on receiver
+calibration. The speed display follows the slower ramped
+ESC command. The ramp affects the physical vehicle only when its ESC is connected
+to the controller's ESC output; actual acceleration also depends on the ESC and load.
+Low range and crawler mode change the ESC ramp; crawler mode activates at master
+volume 45 or below.
 
 With individual PWM inputs, CH1-CH4 use GPIO 13, 12, 14 and 27 respectively.
 Wire receiver channels to the controller's desired logical inputs; unlike bus
@@ -180,11 +232,11 @@ https://forum.arduino.cc/t/mac-os-update-killed-esp32-sketch/969580/24
 
 ## Preview a vehicle on a computer
 
-Open [playvechicle.html](tools/playvechicle.html) in Chrome or Edge. Select a vehicle preset from `src/vehicles`, then select the `src/vehicles/sounds` folder so the browser can read its sound files. Press **Play sequence** to hear startup, five seconds at idle, five seconds accelerating, five seconds at full throttle, five seconds decelerating, another five seconds at idle, and five seconds accelerating in reverse with the reversing sound. The engine returns to idle over at least two seconds, then the horn sounds before shutdown. A parking brake sound follows when one is included. The horn and reversing sound use the preset's volume settings, so they may be muted.
+Open [PlayVehicle.html](tools/PlayVehicle.html) in Chrome or Edge. Select a vehicle preset from `src/vehicles`, then select the `src/vehicles/sounds` folder so the browser can read its sound files. Press **Play sequence** to hear startup, idle, acceleration, full throttle, deceleration, idle, and reverse with the reversing sound. The PistenBully 600 preview derives its RPM ramp times from the preset; other presets use ten-second forward ramps. The engine returns to idle, then the horn sounds before shutdown. A parking brake sound follows when one is included. The horn and reversing sound use the preset's volume settings, so they may be muted.
 
 The preview mixes the selected engine, knock, turbo, fan, and supercharger samples using preset settings. It approximates the controller rather than emulating its full behavior; other effects and remote-control inputs are not simulated. No files are uploaded.
 
-The PistenBully preset is based on the Caterpillar 323 excavator configuration. Its recorded acceleration and deceleration clips replace the engine loop during sustained RPM changes, and its shutdown clip replaces the usual synthesized slowdown. The PC preview plays these clips at the corresponding stages. The supplied stereo recordings are converted to mono with 3x gain; the idle and moving recordings loop independently.
+The PistenBully preset is based on the Caterpillar 323 excavator configuration. Its recorded acceleration and deceleration clips replace the engine loop during sustained RPM changes, and its shutdown clip replaces the usual synthesized slowdown. The PC preview plays the transition recordings at their recorded rate, as the controller does, while the engine loops change pitch with RPM. The supplied stereo recordings are converted to mono with 3x gain; the idle and moving recordings loop independently.
 
 To use it on the controller, select `vehicles/PistenBully.h` in `src/1_Vehicle.h` and disable the previous vehicle selection. Its `DISABLE_SERVO_OUTPUTS` setting prevents the controller from generating servo signals on CH1-CH4 in bus communication modes. It does not disable the separate ESC output or servos connected directly to a receiver. Excavator sound effects still depend on the configured remote channels. Verify the remote profile, channel assignments, communication protocol, and wiring for your model before connecting or driving it. To use controller servo outputs instead, remove `DISABLE_SERVO_OUTPUTS` and select an appropriate excavator servo profile in `src/7_Servos.h`.
 

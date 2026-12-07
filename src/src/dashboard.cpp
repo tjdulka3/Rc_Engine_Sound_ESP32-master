@@ -13,23 +13,25 @@
 
 Dashboard::Dashboard() {}
 
-void Dashboard::init(uint8_t value)
+void Dashboard::init(uint8_t value, int8_t initialGear)
 {
     _tft.init();
     _tft.setRotation(value); // 3 = normal, 1 = upside down
     _tft.fillScreen(TFT_BLACK);
-    drawLogo(0, 0, logo_thediyguy, 80, 80);
-    _tft.drawCentreString("Powered by", 120, 34, 1);
-    _tft.drawCentreString("TheDIYGuy999", 120, 46, 1);
+    drawLogo(0, 0, logo_kaessbohrer, 80, 80);
+    _tft.drawCentreString("PistenBully", 120, 34, 1);
+    _tft.drawCentreString("600", 120, 46, 1);
     delay(1500);
     _tft.fillScreen(TFT_BLACK);
     drawFrame();
+    setGear(initialGear);
     setSpeed(0);
     setRPM(0);
     setFuelLevel(0);
     setAdBlueLevel(0);
     setLeftIndicator(false);
     setRightIndicator(false);
+    setRoofLightIndicator(false);
     setLowBeamIndicator(false);
     setHighBeamIndicator(false);
     setFogLightIndicator(false);
@@ -70,20 +72,7 @@ void Dashboard::setFogLightIndicator(boolean on)
 
 void Dashboard::setGear(int8_t value)
 {
-    char symbol = ' ';
-    if (value == -1)
-    {
-        symbol = 'R';
-    }
-    else if (value == 0)
-    {
-        symbol = 'N';
-    }
-    else if (value > 0 && value < 10)
-    {
-        symbol = '0' + value;
-    }
-    drawGear(symbol);
+    drawGear(value);
 }
 
 void Dashboard::setVolt(float value, float threshold)
@@ -172,8 +161,6 @@ void Dashboard::drawFrame()
 
     drawPump(ADBLUE_CIRCLE_CENTER_X + 4, ADBLUE_CIRCLE_CENTER_Y + 8, TFT_SKYBLUE);
 
-    // gear
-    drawGear('N');
 }
 
 void Dashboard::drawArc(int16_t cx, int16_t cy, int16_t r, int16_t deg_start, int16_t deg_end,
@@ -424,16 +411,20 @@ void Dashboard::drawPump(uint16_t x, uint16_t y, uint32_t color)
     }
 }
 
-void Dashboard::drawGear(char gear)
+void Dashboard::drawGear(int8_t gear)
 {
-    static char lastVal = ' ';
+    static int8_t lastVal = INT8_MIN;
     if (gear == lastVal)
     {
         return;
     }
-    char str[2] = "\0";
-    str[0] = gear;
-    _tft.drawCentreString(str, SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2, 2);
+    if (lastVal != INT8_MIN)
+    {
+        _tft.setTextColor(TFT_BLACK, TFT_BLACK);
+        _tft.drawCentreString(dashboardGearLabel(lastVal), SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2, 2);
+    }
+    _tft.setTextColor(TFT_WHITE, TFT_BLACK);
+    _tft.drawCentreString(dashboardGearLabel(gear), SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2, 2);
     lastVal = gear;
 }
 
@@ -486,7 +477,7 @@ void Dashboard::drawLogo(int16_t x, int16_t y, const uint16_t *bitmap, int16_t w
 
 Dashboard::Dashboard() {}
 
-void Dashboard::init(uint8_t value)
+void Dashboard::init(uint8_t value, int8_t initialGear)
 {
     _tft.init();
     _tft.setRotation(value); // 3 = normal, 1 = upside down
@@ -501,12 +492,14 @@ void Dashboard::init(uint8_t value)
     delay(1500);
     _tft.fillScreen(TFT_BLACK);
     drawFrame();
+    setGear(initialGear);
     setSpeed(0);
     setRPM(0);
     setFuelLevel(0);
     setAdBlueLevel(0);
     setLeftIndicator(false);
     setRightIndicator(false);
+    setRoofLightIndicator(false);
     setLowBeamIndicator(false);
     setHighBeamIndicator(false);
     setFogLightIndicator(false);
@@ -566,20 +559,7 @@ void Dashboard::setFogLightIndicator(boolean on)
 
 void Dashboard::setGear(int8_t value)
 {
-    char symbol = ' ';
-    if (value == -1)
-    {
-        symbol = 'R';
-    }
-    else if (value == 0)
-    {
-        symbol = 'N';
-    }
-    else if (value > 0 && value < 10)
-    {
-        symbol = '0' + value;
-    }
-    drawGear(symbol);
+    drawGear(value);
 }
 
 void Dashboard::setVolt(float value, float threshold)
@@ -702,7 +682,6 @@ void Dashboard::drawFrame()
     _tft.drawCentreString("x100", RPM_CIRCLE_CENTER_X, 70, 1);
     _tft.drawCentreString("km/h", SPEED_CIRCLE_CENTER_X - 3, 60, 1);
 
-    drawGear('N');
 }
 
 void Dashboard::drawNumVel()
@@ -1052,21 +1031,24 @@ void Dashboard::drawPump(uint16_t x, uint16_t y, uint32_t color)
     }
 }
 
-void Dashboard::drawGear(char gear)
+void Dashboard::drawGear(int8_t gear)
 {
-    static char lastVal = ' ';
+    static int8_t lastVal = INT8_MIN;
     if (gear == lastVal)
     {
         return;
     }
-    char str[2] = "\0";
-    str[0] = gear;
 
-    _tft.setTextColor(TFT_BLACK);
-    _tft.drawCentreString(String((lastVal)), RPM_CIRCLE_CENTER_X, RPM_CIRCLE_CENTER_Y - 7, 2);
+    if (lastVal != INT8_MIN)
+    {
+        _tft.setTextColor(TFT_BLACK);
+        const uint8_t lastFont = lastVal == DASHBOARD_GEAR_FORWARD || lastVal == DASHBOARD_GEAR_REVERSE ? 1 : 2;
+        _tft.drawCentreString(dashboardGearLabel(lastVal), RPM_CIRCLE_CENTER_X, RPM_CIRCLE_CENTER_Y - 7, lastFont);
+    }
 
     _tft.setTextColor(TFT_WHITE);
-    _tft.drawCentreString(str, RPM_CIRCLE_CENTER_X, RPM_CIRCLE_CENTER_Y - 7, 2);
+    const uint8_t font = gear == DASHBOARD_GEAR_FORWARD || gear == DASHBOARD_GEAR_REVERSE ? 1 : 2;
+    _tft.drawCentreString(dashboardGearLabel(gear), RPM_CIRCLE_CENTER_X, RPM_CIRCLE_CENTER_Y - 7, font);
     lastVal = gear;
 }
 
@@ -1107,3 +1089,20 @@ void Dashboard::drawLogo(int16_t x, int16_t y, const uint16_t *bitmap, int16_t w
 }
 
 #endif // End of Vrevic dashboard *********************************************************************************************************************
+
+void Dashboard::setRoofLightIndicator(boolean on)
+{
+    const uint32_t color = on ? TFT_ORANGE : offColor;
+    static uint32_t lastVal = TFT_BLACK;
+    if (color == lastVal)
+        return;
+    lastVal = color;
+
+    const int16_t x = SCREEN_WIDTH / 2;
+    const int16_t y = INDICATOR_LEFT_CENTER_Y;
+    _tft.fillRect(x - 3, y - 1, 7, 4, color);
+    _tft.drawLine(x - 4, y + 3, x + 4, y + 3, color);
+    _tft.drawPixel(x, y - 4, color);
+    _tft.drawPixel(x - 5, y - 2, color);
+    _tft.drawPixel(x + 5, y - 2, color);
+}

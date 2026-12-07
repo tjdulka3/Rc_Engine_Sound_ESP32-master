@@ -23,7 +23,8 @@
   X(crawlerEscRampTime, 0, 20) X(globalAccelerationPercentage, 1, 200) \
   X(brakeMargin, 0, 20) X(RZ7886_FREQUENCY, 200, 1000) X(RZ7886_DRAGBRAKE_DUTY, 0, 100) \
   X(CH1L, 600, 2200) X(CH1C, 600, 2200) X(CH1R, 600, 2200) \
-  X(CH2L, 600, 2200) X(CH2C, 600, 2200) X(CH2R, 600, 2200) X(CH4L, 600, 2200) X(CH4R, 600, 2200)
+  X(CH2L, 600, 2200) X(CH2C, 600, 2200) X(CH2R, 600, 2200) X(CH4L, 600, 2200) X(CH4R, 600, 2200) \
+  X(idleShutdownSeconds, 1, maxIdleTimeoutSeconds) X(lightShutdownSeconds, 1, maxIdleTimeoutSeconds)
 
 #define CONFIG_COUNT_FIELD(field, minimum, maximum) + 1
 const size_t configFieldCount = 0 CONFIG_FIELDS(CONFIG_COUNT_FIELD);
@@ -149,11 +150,15 @@ void sendLiveValues(WiFiClient &client)
 #else
   client.print(",\"fuelSource\":\"simulated\",\"voltage\":null");
 #endif
-  client.printf(",\"adblue\":%u,\"gear\":%d,\"leftIndicator\":%s,\"rightIndicator\":%s,"
-                "\"lowBeam\":%s,\"highBeam\":%s,\"fogLight\":%s},\"lights\":{",
+  client.printf(",\"adblue\":%u,\"gear\":%d,\"leftIndicator\":%s,\"rightIndicator\":%s,\"roofLightIndicator\":",
                 dashboardValues.adblue, dashboardValues.gear,
                 dashboardValues.leftIndicator ? "true" : "false",
-                dashboardValues.rightIndicator ? "true" : "false",
+                dashboardValues.rightIndicator ? "true" : "false");
+  if (!dashboardValues.roofLightAvailable)
+    client.print("null");
+  else
+    client.print(dashboardValues.roofLightIndicator ? "true" : "false");
+  client.printf(",\"lowBeam\":%s,\"highBeam\":%s,\"fogLight\":%s},\"lights\":{",
                 dashboardValues.lowBeam ? "true" : "false",
                 dashboardValues.highBeam ? "true" : "false",
                 dashboardValues.fogLight ? "true" : "false");
@@ -517,6 +522,34 @@ void webInterface()
               {
                 sendLiveValues(client);
               }
+              else if (header.startsWith("GET /idle-timeouts?seconds="))
+              {
+                const int start = strlen("GET /idle-timeouts?seconds=");
+                const int end = header.indexOf(' ', start);
+                const String input = end >= start ? header.substring(start, end) : "";
+                size_t position = 0;
+                uint32_t engineSeconds, lightSeconds;
+                const bool valid = end >= start &&
+                                   readConfigValue(input, position, maxIdleTimeoutSeconds, engineSeconds) &&
+                                   engineSeconds >= 1 &&
+                                   readConfigValue(input, position, maxIdleTimeoutSeconds, lightSeconds) &&
+                                   lightSeconds >= 1 && position == input.length() + 1;
+                client.println(valid ? "HTTP/1.1 200 OK" : "HTTP/1.1 400 Bad Request");
+                client.println("Content-Type: text/plain");
+                client.println("Cache-Control: no-store");
+                client.println("Connection: close");
+                client.println();
+                if (valid)
+                {
+                  idleShutdownSeconds = engineSeconds;
+                  lightShutdownSeconds = lightSeconds;
+                  Serial.printf("Idle shutdown timeouts: engine %u seconds, lights %u seconds\n",
+                                (unsigned)engineSeconds, (unsigned)lightSeconds);
+                  client.println("Idle shutdown timeouts applied.");
+                }
+                else
+                  client.println("Both idle timeouts must be whole numbers from 1 to 3600 seconds.");
+              }
               else if (header.startsWith("POST /config/apply?"))
               {
                 int start = strlen("POST /config/apply?");
@@ -687,11 +720,12 @@ void webInterface()
                       ['Display support', d.enabled ? 'Enabled in firmware' : 'Disabled in firmware (preview)'],
                       ['RPM gauge', gauge(d.rpm, ' / 500')],
                       ['Speed gauge', gauge(d.speed, ' (simulated scale)')],
-                      ['Gear', d.gear === -1 ? 'R' : (d.gear === 0 ? 'N' : (d.gear < 10 ? d.gear : 'Blank'))],
+                      ['Gear', d.gear === -3 ? 'FWD' : (d.gear === -4 ? 'REV' : (d.gear === -1 ? 'R' : (d.gear === 0 ? 'N' : (d.gear > 0 && d.gear < 10 ? d.gear : 'Blank'))))],
                       ['Fuel gauge (' + d.fuelSource + ')', gauge(d.fuel, '%')],
                       ['AdBlue gauge (simulated)', gauge(d.adblue, '%')],
                       ['Battery voltage', gauge(d.voltage, ' V')],
                       ['Left indicator', onOff(d.leftIndicator)],
+                      ['Roof-light indicator', d.roofLightIndicator === null ? 'Unavailable' : onOff(d.roofLightIndicator)],
                       ['Right indicator', onOff(d.rightIndicator)],
                       ['Low beam', onOff(d.lowBeam)],
                       ['High beam', onOff(d.highBeam)],
@@ -1538,6 +1572,37 @@ void webInterface()
               client.println("<button type=\"button\" class=\"collapsible\">Light settings</button>");
               client.println("<div class=\"content\">");
 
+              client.printf("<p><label for=\"idleShutdownSeconds\">Engine idle shutdown timeout (seconds, 1-3600):</label><br><input type=\"number\" id=\"idleShutdownSeconds\" class=\"textbox\" min=\"1\" max=\"3600\" step=\"1\" value=\"%u\"></p>", (unsigned)idleShutdownSeconds);
+              client.printf("<p><label for=\"lightShutdownSeconds\">Light idle shutdown timeout (seconds, 1-3600):</label><br><input type=\"number\" id=\"lightShutdownSeconds\" class=\"textbox\" min=\"1\" max=\"3600\" step=\"1\" value=\"%u\"><br><button type=\"button\" class=\"button\" id=\"applyIdleShutdown\">Apply timeouts</button></p>", (unsigned)lightShutdownSeconds);
+#if !defined AUTO_ENGINE_ON_OFF
+              client.println("<p>Automatic engine shutdown is disabled in this remote profile.</p>");
+#endif
+              client.println("<p id=\"idleShutdownStatus\" role=\"status\" aria-live=\"polite\">Save settings &amp; restart to keep changes.</p>");
+#if !defined AUTO_LIGHTS
+              client.println("<p>Automatic lights are disabled in this remote profile.</p>");
+#endif
+              client.println(R"IDLE(<script>
+              document.getElementById('applyIdleShutdown').addEventListener('click', async function() {
+                const status = document.getElementById('idleShutdownStatus');
+                const engine = document.getElementById('idleShutdownSeconds').valueAsNumber;
+                const lights = document.getElementById('lightShutdownSeconds').valueAsNumber;
+                if (![engine, lights].every(value => Number.isInteger(value) && value >= 1 && value <= 3600)) {
+                  status.textContent = 'Enter whole numbers from 1 to 3600 seconds for both timeouts.';
+                  return;
+                }
+                this.disabled = true;
+                try {
+                  const response = await fetch('/idle-timeouts?seconds=' + engine + ',' + lights, {cache:'no-store'});
+                  if (!response.ok) throw new Error(await response.text());
+                  status.textContent = 'Applied. Save settings & restart to keep this value.';
+                } catch (error) {
+                  status.textContent = 'Could not apply timeout: ' + error.message;
+                } finally {
+                  this.disabled = false;
+                }
+              });
+              </script>)IDLE");
+
               // Checkbox21 (Flickering while cranking) ----------------------------------
               client.println("<div class=\"multiColumn\">");
               if (flickeringWileCranking == true)
@@ -2148,19 +2213,27 @@ void webInterface()
                     const saved = JSON.parse(await file.text());
                     const current = await currentConfig();
                     if (!sameKeys(saved, current) || saved.version !== 1 ||
-                        !sameKeys(saved.settings, current.settings) ||
-                        !sameKeys(saved.settings.sounds, current.settings.sounds))
+                        !saved.settings || typeof saved.settings !== 'object' || Array.isArray(saved.settings))
+                      throw new Error('Incompatible configuration file.');
+                    const settings = Object.assign({}, saved.settings);
+                    const missingTimeouts = ['idleShutdownSeconds', 'lightShutdownSeconds'].filter(
+                      key => !Object.prototype.hasOwnProperty.call(settings, key));
+                    missingTimeouts.forEach(key => { settings[key] = current.settings[key]; });
+                    if (!sameKeys(settings, current.settings) ||
+                        !sameKeys(settings.sounds, current.settings.sounds))
                       throw new Error('Incompatible configuration file.');
                     const keys = Object.keys(current.settings).filter(key => key !== 'sounds');
-                    const values = keys.map(key => saved.settings[key])
-                      .concat(Object.keys(current.settings.sounds).map(key => saved.settings.sounds[key]));
+                    const values = keys.map(key => settings[key])
+                      .concat(Object.keys(current.settings.sounds).map(key => settings.sounds[key]));
                     if (!values.every(value => Number.isInteger(value) && value >= 0 && value <= 65535))
                       throw new Error('Configuration contains invalid values.');
                     const response = await fetch('/config/apply?' + values.join(','), {
                       method:'POST', headers:{'X-Config-Import':'1'}, cache:'no-store'
                     });
                     if (!response.ok) throw new Error('Controller rejected the configuration.');
-                    alert('Configuration applied. Use Save settings & restart to keep it.');
+                    alert('Configuration applied. ' +
+                      (missingTimeouts.length ? 'Existing timeout values were retained for settings missing from the older file. ' : '') +
+                      'Use Save settings & restart to keep it.');
                     location.reload();
                   } catch (error) { status.textContent = 'Load failed: ' + error.message; }
                   finally { busy(false); }

@@ -1,5 +1,20 @@
+#pragma once
+
 #include "Arduino.h"
 #include <TFT_eSPI.h> // https://github.com/Bodmer/TFT_eSPI
+
+const int8_t DASHBOARD_GEAR_FORWARD = -3;
+const int8_t DASHBOARD_GEAR_REVERSE = -4;
+
+inline const char *dashboardGearLabel(int8_t gear)
+{
+    if (gear == DASHBOARD_GEAR_FORWARD) return "FWD";
+    if (gear == DASHBOARD_GEAR_REVERSE) return "REV";
+    if (gear == -1) return "R";
+    if (gear == 0) return "N";
+    static const char *const numbers[] = {" ", "1", "2", "3", "4", "5", "6", "7", "8", "9"};
+    return gear > 0 && gear < 10 ? numbers[gear] : " ";
+}
 
 //#define FREVIC_DASHBOARD // Define this, if you awant to use the nice alternative dashboard from Frevic
 
@@ -129,7 +144,7 @@ public:
      * (0,0) is the upper left corner if the connector is on the top.
      * Draws static dashboard elements and sets all values to 0.
      */
-    void init(uint8_t value);
+    void init(uint8_t value, int8_t initialGear = 0);
 
     /**
      * Sets the state of the left turn signal.
@@ -142,6 +157,8 @@ public:
      * @param on - true to show the signal, false to deactivate it
      */
     void setRightIndicator(boolean on);
+
+    void setRoofLightIndicator(boolean on);
 
     /**
      * Sets the state of the low beam lights.
@@ -187,7 +204,7 @@ public:
 
     /**
      * Sets the gear to show.
-     * @param value - -1 for R, 0 for N, > 0 for gear number
+     * @param value - DASHBOARD_GEAR_FORWARD, DASHBOARD_GEAR_REVERSE, -1 for R, 0 for N, or a gear number
      */
     void setGear(int8_t value);
     void setVolt(float value, float threshold);
@@ -210,7 +227,7 @@ private:
     void drawFuel(uint16_t value);
     void drawAdBlue(uint16_t value);
     void drawPump(uint16_t x, uint16_t y, uint32_t color);
-    void drawGear(char gear);
+    void drawGear(int8_t gear);
     void drawVolt(float volt, float threshold);
 
     void drawLogo(int16_t x, int16_t y, const uint16_t *bitmap, int16_t w, int16_t h); //Logo
@@ -386,7 +403,7 @@ public:
      * (0,0) is the upper left corner if the connector is on the top.
      * Draws static dashboard elements and sets all values to 0.
      */
-    void init(uint8_t value);
+    void init(uint8_t value, int8_t initialGear = 0);
 
     /**
      * Sets the state of the left turn signal.
@@ -399,6 +416,8 @@ public:
      * @param on - true to show the signal, false to deactivate it
      */
     void setRightIndicator(boolean on);
+
+    void setRoofLightIndicator(boolean on);
 
     /**
      * Sets the state of the low beam lights.
@@ -444,7 +463,7 @@ public:
 
     /**
      * Sets the gear to show.
-     * @param value - -1 for R, 0 for N, > 0 for gear number
+     * @param value - DASHBOARD_GEAR_FORWARD, DASHBOARD_GEAR_REVERSE, -1 for R, 0 for N, or a gear number
      */
     void setGear(int8_t value);
     void setVolt(float value, float threshold);
@@ -468,7 +487,7 @@ private:
     void drawFuel(uint16_t value);
     void drawAdBlue(uint16_t value);
     void drawPump(uint16_t x, uint16_t y, uint32_t color);
-    void drawGear(char gear);
+    void drawGear(int8_t gear);
     void drawVolt(float volt, float threshold);
 
     void drawIndicadorFr(int16_t cx, int16_t cy, uint16_t len, int16_t deg_pos,

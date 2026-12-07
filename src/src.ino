@@ -17,7 +17,7 @@
    Arduino IDE is supported as well, but I recommend to use VS Code, because libraries and boards are managed automatically.
 */
 
-char codeVersion[] = "10.2.01"; // Software revision.
+char codeVersion[] = "10.2.23"; // Software revision.
 
 //
 // =======================================================================================================
@@ -57,6 +57,10 @@ char codeVersion[] = "10.2.01"; // Software revision.
 #include "./8_Sound.h"           // <<------- Sound related adjustments
 #include "./9_Dashboard.h"       // <<------- Dashboard related adjustments
 #include "./10_Trailer.h"        // <<------- Trailer related adjustments
+
+#if defined SINGLE_SPEED_TRANSMISSION
+static_assert(!automatic && !doubleClutch, "Single-speed transmission cannot use automatic or double-clutch simulation");
+#endif
 
 // TODO = Things to clean up!
 
@@ -482,7 +486,7 @@ volatile boolean escIsBraking = false; // ESC is in a braking state
 volatile boolean escIsDriving = false; // ESC is in a driving state
 volatile boolean escInReverse = false; // ESC is driving or braking backwards
 volatile boolean brakeDetect = false;  // Additional brake detect signal, enabled immediately, if brake applied
-int8_t driveState = 0;                 // for ESC state machine
+volatile int8_t driveState = 0;        // for ESC state machine
 uint16_t escPulseMax = 2000;           // ESC calibration variables (values will be changed later)
 uint16_t escPulseMin = 1000;
 uint16_t escPulseMaxNeutral = 1500;
@@ -562,6 +566,9 @@ uint8_t broadcastAddress3[6];
 #define EEPROM_SIZE 512 // 512 Bytes (512 is maximum)
 
 #define adr_eprom_init 0 // Eeprom initialized or not?
+#define adr_eprom_idleShutdownSeconds 1 // Two bytes
+#define adr_eprom_idleShutdownMarker 3
+#define idleShutdownMarker 0xA7
 
 // Trailer
 #define adr_eprom_useTrailer1 4 // Trailer 1
@@ -617,6 +624,8 @@ uint8_t broadcastAddress3[6];
 #define adr_eprom_esc_reverse_plus 180
 #define adr_eprom_crawler_esc_ramp_time 184
 #define adr_eprom_global_acceleration_percentage 188
+#define adr_eprom_lightShutdownSeconds 192 // Two bytes
+#define adr_eprom_lightShutdownMarker 194
 
 #define adr_eprom_rz7886_brake_margin 200
 #define adr_eprom_rz7886_frequency 204
@@ -2989,6 +2998,7 @@ void mcpwmOutput()
     }
 
     // Shifting CH2 **********************
+#if !defined SINGLE_SPEED_TRANSMISSION
     static uint16_t shiftingServoMicros;
 #if not defined MODE1_SHIFTING
     if (selectedGear == 1)
@@ -3014,6 +3024,7 @@ void mcpwmOutput()
     }
 #endif
     mcpwm_set_duty_in_us(MCPWM_UNIT_0, MCPWM_TIMER_0, MCPWM_OPR_B, shiftingServoMicros);
+#endif
 
     // Winch CH3 **********************
 #if defined NO_WINCH_DELAY
@@ -3427,6 +3438,10 @@ void eepromInit()
   if (EEPROM.read(adr_eprom_init) != eeprom_id)
   { // Only do init, if ID has changed!
     EEPROM.write(adr_eprom_init, eeprom_id);
+    EEPROM.writeUShort(adr_eprom_idleShutdownSeconds, defaultIdleShutdownSeconds);
+    EEPROM.write(adr_eprom_idleShutdownMarker, idleShutdownMarker);
+    EEPROM.writeUShort(adr_eprom_lightShutdownSeconds, defaultLightShutdownSeconds);
+    EEPROM.write(adr_eprom_lightShutdownMarker, idleShutdownMarker);
 
     for (int i = 0; i < soundVolumeCount; i++)
       EEPROM.writeUShort(adr_eprom_soundVolumes + 2 * i, *soundVolumeTable[i].value); // Vehicle default volumes
@@ -3512,6 +3527,11 @@ void eepromWrite()
 
   disableAllInterrupts(); // This is very important!
 
+  EEPROM.writeUShort(adr_eprom_idleShutdownSeconds, idleShutdownSeconds);
+  EEPROM.write(adr_eprom_idleShutdownMarker, idleShutdownMarker);
+  EEPROM.writeUShort(adr_eprom_lightShutdownSeconds, lightShutdownSeconds);
+  EEPROM.write(adr_eprom_lightShutdownMarker, idleShutdownMarker);
+
   EEPROM.write(adr_eprom_useTrailer1, useTrailer1);
   EEPROM.write(adr_eprom_Trailer1Mac0, broadcastAddress1[0]); // Should always be 0xFE!
   EEPROM.write(adr_eprom_Trailer1Mac1, broadcastAddress1[1]); // Country number
@@ -3594,6 +3614,25 @@ void eepromWrite()
 // Read values from EEPROM ------
 void eepromRead()
 {
+  const uint16_t storedIdleTimeout = EEPROM.readUShort(adr_eprom_idleShutdownSeconds);
+  if (EEPROM.read(adr_eprom_idleShutdownMarker) == idleShutdownMarker &&
+      storedIdleTimeout >= 1 && storedIdleTimeout <= maxIdleTimeoutSeconds)
+    idleShutdownSeconds = storedIdleTimeout;
+  else
+  {
+    idleShutdownSeconds = defaultIdleShutdownSeconds;
+    Serial.println("Idle shutdown timeout missing or invalid; using 20 seconds.");
+  }
+  const uint16_t storedLightTimeout = EEPROM.readUShort(adr_eprom_lightShutdownSeconds);
+  if (EEPROM.read(adr_eprom_lightShutdownMarker) == idleShutdownMarker &&
+      storedLightTimeout >= 1 && storedLightTimeout <= maxIdleTimeoutSeconds)
+    lightShutdownSeconds = storedLightTimeout;
+  else
+  {
+    lightShutdownSeconds = defaultLightShutdownSeconds;
+    Serial.println("Light shutdown timeout missing or invalid; using 30 seconds.");
+  }
+
   useTrailer1 = EEPROM.read(adr_eprom_useTrailer1);
   broadcastAddress1[0] = EEPROM.read(adr_eprom_Trailer1Mac0);
   broadcastAddress1[1] = EEPROM.read(adr_eprom_Trailer1Mac1);
@@ -3997,7 +4036,9 @@ void engineMassSimulation()
   static unsigned long blowoffMillis;
   uint8_t timeBase;
 
-#ifdef SUPER_SLOW
+#if defined PB600_RPM_RAMP_INTERVAL_MS
+  timeBase = PB600_RPM_RAMP_INTERVAL_MS;
+#elif defined SUPER_SLOW
   timeBase = 6; // super slow running, heavy engines, for example locomotive diesels
 #else
   timeBase = 2;
@@ -4006,7 +4047,7 @@ void engineMassSimulation()
   _currentThrottle = currentThrottle;
 
   if (millis() - throtMillis > timeBase)
-  { // Every 2 or 6ms
+  { // Timed RPM update
     throtMillis = millis();
 
     if (_currentThrottle > 500)
@@ -4018,6 +4059,14 @@ void engineMassSimulation()
 
     targetRpm = _currentThrottle - hydraulicLoad;
     targetRpm = constrain(targetRpm, 0, 500);
+
+#elif defined SINGLE_SPEED_TRANSMISSION
+    clutchDisengaged = false;
+#if defined PB600_RPM_RAMP_INTERVAL_MS
+    targetRpm = _currentThrottle;
+#else
+    targetRpm = reMap(curveLinear, currentSpeed);
+#endif
 
 #else // Normal mode ---
     // if ((currentSpeed < clutchEngagingPoint && _currentRpm < maxClutchSlippingRpm) || gearUpShiftingInProgress || gearDownShiftingInProgress || neutralGear || _currentRpm < 200) { // TODO Bug?
@@ -4088,8 +4137,10 @@ void engineMassSimulation()
 
     // Engine RPM **************************************************************************************
 
+#if !defined PB600_RPM_RAMP_INTERVAL_MS || !defined SINGLE_SPEED_TRANSMISSION
     if (escIsBraking && currentSpeed < clutchEngagingPoint)
       targetRpm = 0; // keep engine @idle rpm, if braking at very low speed
+#endif
 
 #if defined LOADER_MODE || defined CRANE_MODE || defined DUMP_BED || defined HOOK_LIFT
     // If requested hydraulic rpm is higher, use it (for loader)
@@ -4101,6 +4152,21 @@ void engineMassSimulation()
 #endif
 
     // Accelerate engine
+#if defined PB600_RPM_RAMP_INTERVAL_MS && defined SINGLE_SPEED_TRANSMISSION
+    if (targetRpm > _currentRpm && engineState == RUNNING && engineRunning && !airBrakeTrigger)
+    {
+      _currentRpm += acc;
+      if (_currentRpm > targetRpm)
+        _currentRpm = targetRpm;
+    }
+
+    if (targetRpm < _currentRpm)
+    {
+      _currentRpm -= dec;
+      if (_currentRpm < targetRpm)
+        _currentRpm = targetRpm;
+    }
+#else
     if (targetRpm > (_currentRpm + acc) && (_currentRpm + acc) < maxRpm && engineState == RUNNING && engineRunning)
     {
       if (!airBrakeTrigger)
@@ -4121,8 +4187,9 @@ void engineMassSimulation()
       if (_currentRpm < minRpm)
         _currentRpm = minRpm;
     }
+#endif
 
-#if (defined VIRTUAL_3_SPEED || defined VIRTUAL_16_SPEED_SEQUENTIAL) and not defined STEAM_LOCOMOTIVE_MODE
+#if (defined VIRTUAL_3_SPEED || defined VIRTUAL_16_SPEED_SEQUENTIAL) && !defined STEAM_LOCOMOTIVE_MODE && !defined SINGLE_SPEED_TRANSMISSION
     // Limit top speed, depending on manual gear ratio. Ensures, that the engine will not blow up!
     if (!automatic && !doubleClutch)
       speedLimit = maxRpm * 10 / virtualManualGearRatio[selectedGear];
@@ -4173,19 +4240,19 @@ void engineOnOff()
   // static unsigned long pulseDelayMillis; // TODO
   static unsigned long idleDelayMillis;
 
-  // Engine automatically switched on or off depending on throttle position and 15s delay timne
+  // Engine automatically switched on or off depending on throttle position and idle timeout
   if (currentThrottle > 80 || driveState != 0)
     idleDelayMillis = millis(); // reset delay timer, if throttle not in neutral
 
 #ifdef AUTO_ENGINE_ON_OFF
-  if (millis() - idleDelayMillis > 15000)
+  if (millis() - idleDelayMillis > (unsigned long)idleShutdownSeconds * 1000UL)
   {
     engineOn = false; // after delay, switch engine off
   }
 #endif
 
 #ifdef AUTO_LIGHTS
-  if (millis() - idleDelayMillis > 10000)
+  if (millis() - idleDelayMillis > (unsigned long)lightShutdownSeconds * 1000UL)
   {
     lightsOn = false; // after delay, switch light off
   }
@@ -4486,7 +4553,7 @@ void led()
     else
       xenonIgnitionFlash = 170; // bulb is brighter for 50ms
   }
-  if (lightsOn && (engineRunning || engineStart))
+  if (lightsOn)
   {
     headLight.pwm(constrain(255 - crankingDim - dipDim + xenonIgnitionFlash, 0, 255));
     brakeLightsSub(rearlightDimmedBrightness);
@@ -4502,7 +4569,7 @@ void led()
   }
 
   // Foglights ----
-  if (lightsOn && engineRunning)
+  if (lightsOn)
   {
     fogLight.pwm(200 - crankingDim);
     fogLightOn = true;
@@ -4515,7 +4582,11 @@ void led()
 
   // Roof lights ----
   if (lightsOn)
+#if defined PB600_CONFIG && defined PB600_XBOX
+    roofLight.flash(100, 100, 400, 2);
+#else
     roofLight.pwm(130 - crankingDim);
+#endif
   else
     roofLight.off();
 
@@ -4989,7 +5060,9 @@ void esc()
 
 #if not defined TRACKED_MODE && not defined AIRPLANE_MODE // No ESC control in TRACKED_MODE or in AIRPLANE_MODE
                                                           // Gear dependent ramp speed for acceleration & deceleration
-#if defined VIRTUAL_3_SPEED
+#if defined SINGLE_SPEED_TRANSMISSION
+  escRampTime = escRampTimeSecondGear;
+#elif defined VIRTUAL_3_SPEED
   escRampTime = escRampTimeThirdGear * 10 / virtualManualGearRatio[selectedGear];
 
 #elif defined VIRTUAL_16_SPEED_SEQUENTIAL
@@ -5096,7 +5169,7 @@ void esc()
       escInReverse = false;
       escIsDriving = false;
       escPulseWidth = pulseZero[3]; // ESC to neutral position
-#ifdef VIRTUAL_16_SPEED_SEQUENTIAL
+#if defined VIRTUAL_16_SPEED_SEQUENTIAL && !defined SINGLE_SPEED_TRANSMISSION
       selectedGear = 1;
 #endif
 
@@ -5758,7 +5831,7 @@ void rcTriggerRead()
 #if not defined CRANE_MODE
   // Mode 1 ----
   mode1 = mode1Trigger.onOff(pulseWidth[8], 1800, 1200); // CH8 (MODE1)
-#ifdef TRANSMISSION_NEUTRAL
+#if defined TRANSMISSION_NEUTRAL && !defined SINGLE_SPEED_TRANSMISSION
   neutralGear = mode1; // Transmission neutral
 #endif
 
@@ -5869,7 +5942,7 @@ void trailerPresenceSwitchRead()
     Speed needle jump if shifting real 3 speed transmission. Better calibration needed
 */
 
-bool engineStartAnimation()
+bool engineStartAnimation(bool reset)
 {
   static bool dirUp = true;
   static uint32_t lastFrameTime = millis();
@@ -5878,6 +5951,23 @@ bool engineStartAnimation()
   static int16_t fuel = 0;
   static uint16_t adblue = 0;
   static int16_t currentStep = 0; // 50 in total
+#if defined DASHBOARD_RPM_LIMIT_PERCENT
+  const uint16_t rpmSweepMax = RPM_MAX * DASHBOARD_RPM_LIMIT_PERCENT / 100;
+#else
+  const uint16_t rpmSweepMax = RPM_MAX;
+#endif
+
+  if (reset)
+  {
+    dirUp = true;
+    lastFrameTime = millis();
+    rpm = 0;
+    speed = 0;
+    fuel = 0;
+    adblue = 0;
+    currentStep = 0;
+    return false;
+  }
 
   if (millis() - lastFrameTime > 14)
   {
@@ -5887,7 +5977,7 @@ bool engineStartAnimation()
     dashboard.setAdBlueLevel(adblue);
 
     speed += (dirUp ? 1 : -1) * (SPEED_MAX - SPEED_MIN) / 50;
-    rpm += (dirUp ? 1 : -1) * (RPM_MAX - RPM_MIN) / 50;
+    rpm += (dirUp ? 1 : -1) * (rpmSweepMax - RPM_MIN) / 50;
     fuel += (dirUp ? 1 : -1) * (FUEL_MAX - FUEL_MIN) / 50;
     adblue += (dirUp ? 1 : -1) * (ADBLUE_MAX - ADBLUE_MIN) / 50;
     currentStep = currentStep + (dirUp ? 1 : -1);
@@ -5897,7 +5987,7 @@ bool engineStartAnimation()
     if (dirUp && currentStep >= 50)
     {
       speed = SPEED_MAX;
-      rpm = RPM_MAX;
+      rpm = rpmSweepMax;
       fuel = FUEL_MAX;
       adblue = ADBLUE_MAX;
       currentStep = 50;
@@ -5932,13 +6022,29 @@ void updateDashboard()
   {
 
     // Start animation triggering
+#if defined PB600_XBOX && defined PB600_CONFIG
+    if ((engineState == STARTING || engineState == RUNNING) &&
+        !startAnimationFinished && currentThrottle > 0)
+    {
+      engineStartAnimation(true);
+      startAnimationFinished = true;
+    }
+#endif
     if ((engineState == STARTING || engineState == RUNNING) && !startAnimationFinished)
     {
-      startAnimationFinished = engineStartAnimation();
+#if defined SINGLE_SPEED_TRANSMISSION
+      dashboard.setGear(calculateDashboardValues().gear);
+#endif
+      dashboard.setRoofLightIndicator(calculateDashboardValues().roofLightIndicator);
+      startAnimationFinished = engineStartAnimation(false);
       return;
     }
     else if (engineState == OFF)
     {
+#if defined PB600_XBOX && defined PB600_CONFIG
+      if (!startAnimationFinished)
+        engineStartAnimation(true);
+#endif
       startAnimationFinished = false;
     }
 
@@ -5959,6 +6065,7 @@ void updateDashboard()
     // Indicator lamps
     dashboard.setLeftIndicator(values.leftIndicator);
     dashboard.setRightIndicator(values.rightIndicator);
+    dashboard.setRoofLightIndicator(values.roofLightIndicator);
     dashboard.setLowBeamIndicator(values.lowBeam);
     dashboard.setHighBeamIndicator(values.highBeam);
     dashboard.setFogLightIndicator(values.fogLight);
@@ -6872,7 +6979,9 @@ void Task1code(void *pvParameters)
 #endif
 
     // Gearbox detection
+#if !defined SINGLE_SPEED_TRANSMISSION
     gearboxDetection();
+#endif
 
     // ESC control & low discharge protection
     esc();
